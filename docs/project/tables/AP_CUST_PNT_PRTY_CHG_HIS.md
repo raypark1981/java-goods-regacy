@@ -21,6 +21,8 @@
 | 8 | | CHGP_IP | 변경자IP | VARCHAR2(30) | N | |
 | 9 | | CHG_DTM | 변경일시 | VARCHAR2(14) | N | yyyyMMddHHmmss |
 
+> **DB 반영 오타 확인 필요**: 로컬 DB 실제 컬럼명이 `RGST_IP`/`CHGP_IP`가 아니라 `RGST_JP`/`CHGP_JP`로 되어 있음(2026-08 확인). 다른 모든 테이블은 예외 없이 `_IP`를 쓰고 있어 DDL 반영 시 오타로 추정. 코드/문서는 `_IP` 기준으로 유지하고, DB 컬럼명을 `RENAME COLUMN`으로 맞춰야 함.
+
 ---
 
 ## CREATE TABLE

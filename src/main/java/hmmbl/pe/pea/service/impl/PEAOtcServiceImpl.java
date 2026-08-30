@@ -1,0 +1,154 @@
+package hmmbl.pe.pea.service.impl;
+
+import hmmbl.pe.pea.service.PEAOtcService;
+import hmmbl.pe.pea.service.dao.PEAOtcDAO;
+import hmmbl.pe.pea.vo.PEAOtcCreHisVO;
+import hmmbl.pe.pea.vo.PEAOtcReq;
+import hmmbl.pe.pea.vo.PEAOtcResVO;
+import lombok.RequiredArgsConstructor;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
+import javax.servlet.http.HttpServletRequest;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+
+@Service
+@RequiredArgsConstructor
+public class PEAOtcServiceImpl implements PEAOtcService {
+
+    private static final Logger logger = LoggerFactory.getLogger(PEAOtcServiceImpl.class);
+
+    private static final DateTimeFormatter DTM_FORMATTER = DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
+    // OTC_BCD_CD 규칙: "750003"으로 시작하는 20자리 숫자
+    private static final String OTC_CODE_PREFIX = "750003";
+    private static final int OTC_CODE_TOTAL_LENGTH = 20;
+    private static final String OTC_CODE_DIGITS = "0123456789";
+    // 임시 확인 TODO 실제 유효시간 정책 확인 필요. 현재는 임시값 5분.
+    private static final long OTC_VALID_MINUTES = 5;
+
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    private final PEAOtcDAO peaOtcDAO;
+
+    /** OTC 발급. */
+    @Override
+    public PEAOtcResVO.Issue issueOtc(PEAOtcReq.Issue reqVO, HttpServletRequest request) throws Exception {
+        logger.debug("issueOtc start");
+
+        LocalDateTime now = LocalDateTime.now();
+        String issuDtm = now.format(DTM_FORMATTER);
+        String vlidEndDtm = now.plusMinutes(OTC_VALID_MINUTES).format(DTM_FORMATTER);
+        String otcBcdCd = generateOtcCode();
+
+        PEAOtcCreHisVO otcVO = new PEAOtcCreHisVO();
+        otcVO.setMcustNo(reqVO.getMcustNo());
+        otcVO.setOtcBcdCd(otcBcdCd);
+        otcVO.setIssuDtm(issuDtm);
+        otcVO.setVlidEndDtm(vlidEndDtm);
+        otcVO.setUseYn("N");
+        // 임시 확인 TODO 세션 로그인 정보(등록자ID)로 교체 필요. 현재는 임시값.
+        otcVO.setRgstId(reqVO.getMcustNo());
+        otcVO.setRgstIp(request.getRemoteAddr());
+        otcVO.setChgpId(reqVO.getMcustNo());
+        otcVO.setChgpIp(request.getRemoteAddr());
+        peaOtcDAO.insertOtcCreHis(otcVO);
+
+        logger.info("OTC 발급 완료 - mcustNo: {}", reqVO.getMcustNo());
+
+        PEAOtcResVO.Issue resVO = new PEAOtcResVO.Issue();
+        resVO.setMcustNo(reqVO.getMcustNo());
+        resVO.setOtcBcdCd(otcBcdCd);
+        resVO.setVlidEndDtm(vlidEndDtm);
+
+        logger.debug("issueOtc end");
+        return resVO;
+    }
+
+    /** OTC 검증(사용 처리). */
+    @Override
+    public PEAOtcResVO.Verify verifyOtc(PEAOtcReq.Verify reqVO, HttpServletRequest request) throws Exception {
+        logger.debug("verifyOtc start");
+
+        if (reqVO.getOtcBcdCd() == null || reqVO.getOtcBcdCd().isEmpty()) {
+            throw new IllegalStateException("OTC 값이 없습니다.");
+        }
+
+        PEAOtcCreHisVO otcVO = peaOtcDAO.selectOtcCreHisByCode(reqVO.getOtcBcdCd());
+        if (otcVO == null) {
+            logger.warn("존재하지 않는 OTC 검증 시도 - otcBcdCd: {}", reqVO.getOtcBcdCd());
+            throw new IllegalStateException("존재하지 않는 OTC입니다.");
+        }
+        if ("Y".equals(otcVO.getUseYn())) {
+            logger.warn("이미 사용된 OTC 검증 시도 - mcustNo: {}, otcCreSeq: {}", otcVO.getMcustNo(), otcVO.getOtcCreSeq());
+            throw new IllegalStateException("이미 사용된 OTC입니다.");
+        }
+
+        String now = LocalDateTime.now().format(DTM_FORMATTER);
+        if (otcVO.getVlidEndDtm() != null && now.compareTo(otcVO.getVlidEndDtm()) > 0) {
+            logger.warn("만료된 OTC 검증 시도 - mcustNo: {}, otcCreSeq: {}", otcVO.getMcustNo(), otcVO.getOtcCreSeq());
+            throw new IllegalStateException("만료된 OTC입니다.");
+        }
+
+        // POS 전달값은 실제 원장 식별값이라 임의로 자르면 안 됨 - DB 컬럼 크기 초과 시 명확한 에러로 막는다.
+        validateMaxBytes("승인원장번호(aprvlLedgNo)", reqVO.getAprvlLedgNo(), 18);
+        validateMaxBytes("승인원장상세번호(apledgPtcno)", reqVO.getApledgPtcno(), 19);
+        validateMaxBytes("참여사ID(ptcoId)", reqVO.getPtcoId(), 4);
+        validateMaxBytes("참여사채널ID(ptcoChId)", reqVO.getPtcoChId(), 4);
+        validateMaxBytes("카드번호(crdNo)", reqVO.getCrdNo(), 16);
+
+        otcVO.setUseYn("Y");
+        otcVO.setUseDtm(now);
+        otcVO.setAprvlLedgNo(reqVO.getAprvlLedgNo());
+        otcVO.setApledgPtcno(reqVO.getApledgPtcno());
+        otcVO.setPtcoId(reqVO.getPtcoId());
+        otcVO.setPtcoChId(reqVO.getPtcoChId());
+        otcVO.setCrdNo(reqVO.getCrdNo());
+        // 임시 확인 TODO 세션 로그인 정보(등록자ID)로 교체 필요. 현재는 임시값.
+        otcVO.setChgpId(otcVO.getMcustNo());
+        otcVO.setChgpIp(request.getRemoteAddr());
+
+        int updatedCount = peaOtcDAO.updateOtcUsed(otcVO);
+        if (updatedCount == 0) {
+            // 동시에 같은 OTC로 두 번 검증을 시도한 경합 상황(둘 중 하나만 성공)으로 추정.
+            logger.warn("OTC 사용 처리 실패(0건 갱신) - mcustNo: {}, otcCreSeq: {}", otcVO.getMcustNo(), otcVO.getOtcCreSeq());
+            throw new IllegalStateException("OTC 처리에 실패했습니다. 다시 시도해주세요.");
+        }
+
+        logger.info("OTC 검증 완료 - mcustNo: {}, otcCreSeq: {}", otcVO.getMcustNo(), otcVO.getOtcCreSeq());
+
+        PEAOtcResVO.Verify resVO = new PEAOtcResVO.Verify();
+        resVO.setMcustNo(otcVO.getMcustNo());
+        resVO.setMessage("OTC 검증 완료");
+
+        logger.debug("verifyOtc end");
+        return resVO;
+    }
+
+    /**
+     * DB 컬럼 크기(BYTE) 초과 여부를 미리 검증한다. 값이 null이면 통과(컬럼이 nullable인 경우).
+     * ORA-12899(값이 너무 큼)를 DB까지 안 가고 여기서 명확한 메시지로 막기 위함.
+     */
+    private void validateMaxBytes(String fieldLabel, String value, int maxBytes) {
+        if (value == null) {
+            return;
+        }
+        int actualBytes = value.getBytes(StandardCharsets.UTF_8).length;
+        if (actualBytes > maxBytes) {
+            throw new IllegalStateException(
+                    String.format("%s 값이 너무 깁니다. (실제: %d byte, 최대: %d byte)", fieldLabel, actualBytes, maxBytes));
+        }
+    }
+
+    private String generateOtcCode() {
+        StringBuilder sb = new StringBuilder(OTC_CODE_PREFIX);
+        int randomLength = OTC_CODE_TOTAL_LENGTH - OTC_CODE_PREFIX.length();
+        for (int i = 0; i < randomLength; i++) {
+            sb.append(OTC_CODE_DIGITS.charAt(RANDOM.nextInt(OTC_CODE_DIGITS.length())));
+        }
+        return sb.toString();
+    }
+}

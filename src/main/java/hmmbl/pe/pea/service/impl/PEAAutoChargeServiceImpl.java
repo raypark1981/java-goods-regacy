@@ -8,12 +8,19 @@ import hmmbl.pe.pea.util.PEAAutoChargeUtil;
 import hmmbl.pe.pea.vo.PEAAutoChargeReq;
 import hmmbl.pe.pea.vo.PEAAutoChargeResVO;
 import hmmbl.pe.pea.vo.PEAAutoChargeVO;
+import hmmbl.pe.pea.vo.PEAAutoChrgReqDtlVO;
 import hmmbl.pe.pea.vo.PEAPntAutoChrgHisVO;
+import hmmbl.pe.pea.vo.PEAPntInfVO;
+import hmmbl.pe.pea.vo.PEAPntPriorityVO;
+import hmmbl.pe.pea.vo.PEAPntPrtyChgHisVO;
+import hmmbl.pe.pea.vo.PEARsvChrgReqDtlVO;
+import lombok.RequiredArgsConstructor;
 import org.json.simple.JSONObject;
 import org.json.simple.JSONArray;
 import org.json.simple.parser.JSONParser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import javax.servlet.http.HttpServletRequest;
@@ -28,15 +35,22 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 @Service
+@RequiredArgsConstructor
 public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
 
     private static final Logger logger = LoggerFactory.getLogger(PEAAutoChargeServiceImpl.class);
-    private static final String TOSS_BILLING_AUTH_URL    = "https://api.tosspayments.com/v1/billing/authorizations/issue";
-    private static final String TOSS_BILLING_PAYMENT_URL = "https://api.tosspayments.com/v1/billing/";
-    private static final String TOSS_PAYMENT_URL     = "https://api.tosspayments.com/v1/payments/";
+
+    // Host는 환경별로 바뀔 수 있어 프로퍼티(context-properties)로 외부화, 경로는 고정이라 상수로 유지.
+    @Value("${toss.api.host}")
+    private String tossApiHost;
+    private static final String BILLING_AUTH_PATH    = "/v1/billing/authorizations/issue";
+    private static final String BILLING_PAYMENT_PATH = "/v1/billing/";
+    private static final String PAYMENT_PATH         = "/v1/payments/";
+
     private static final String TOSS_SECRET_KEY_ENV = "TOSS_SECRET_KEY";
     //TOSS_SECRET_KEY=test_sk_eqRGgYO1r5jywQJZqn518QnN2Eya
 //    TOSS_SECRET_KEY=test_sk_DpexMgkW36oknkdeNL6BVGbR5ozO
@@ -58,10 +72,6 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
 
     private final PEAAutoChargeDAO peaAutoChargeDAO;
 
-    public PEAAutoChargeServiceImpl(PEAAutoChargeDAO peaAutoChargeDAO) {
-        this.peaAutoChargeDAO = peaAutoChargeDAO;
-    }
-
     /** 빌링키 발급 및 저장. */
     @Override
     public PEAAutoChargeResVO issueBillingKey(PEAAutoChargeReq.BillingAuthIssue reqVO, HttpServletRequest request) throws Exception {
@@ -79,7 +89,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         requestBody.put("authKey",     reqVO.getAuthKey());
         requestBody.put("customerKey", reqVO.getCustomerKey());
 
-        JSONObject tossRes = postJson(TOSS_BILLING_AUTH_URL, secretKey, requestBody);
+        JSONObject tossRes = postJson(tossApiHost + BILLING_AUTH_PATH, secretKey, requestBody);
 
         int statusCode = (Integer) tossRes.get("statusCode");
         if (statusCode < 200 || statusCode >= 300) {
@@ -101,8 +111,9 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         String bankAcntNm = (String) transfer.get("bankName");
         String acntNo = (String) transfer.get("bankAccountNumber");
 
+        // 고칠 부분
         Map<String, Object> maxAcntSeqMap = peaAutoChargeDAO.selectMaxAcntSeq(reqVO.getMcustNo());
-        Number maxAcntSeq = (Number) maxAcntSeqMap.get("ACNT_SEQ");
+        Number maxAcntSeq = maxAcntSeqMap == null ? null : (Number) maxAcntSeqMap.get("ACNT_SEQ");
         int acntSeq = maxAcntSeq == null ? 1 : maxAcntSeq.intValue() + 1;
 
         Map<String, Object> acntMap = new HashMap<>();
@@ -135,36 +146,64 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         PayMethod payMethod = PayMethod.of(reqVO.getPayMethod());
         logger.debug("requestAutoCharge payMethod: {}", payMethod);
 
-        Map<String, Object> billingInfo = validationBillingKey(reqVO.getMcustNo());
+        List<PEAAutoChargeVO> billingAccounts = validationBillingKey(reqVO.getMcustNo());
 
         int maxChargeAmt = peaAutoChargeDAO.selectMaxChargeAmt();
         int chargeAmt = PEAAutoChargeUtil.calculateChargeAmount(reqVO.getChargeAmt(), maxChargeAmt);
         logger.info("자동충전 금액 산정 완료 - mcustNo: {}, 요청금액: {}, 충전금액: {}",
                 reqVO.getMcustNo(), reqVO.getChargeAmt(), chargeAmt);
 
-        Integer acntSeq = (Integer) billingInfo.get("acntSeq");
-        String bankGbcd = (String) billingInfo.get("bankGbcd");
-        String acntNo = (String) billingInfo.get("acntNo");
-        String bankAcntNm = (String) billingInfo.get("bankAcntNm");
+        // 1순위 계좌로 결제 시도, 실패하면 2순위 계좌로 재시도한다.
+        PEAAutoChargeVO usedAcnt = null;
+        JSONObject tossPayment = null;
+        Exception lastFailure = null;
+        int attemptSeq = 0;
+
+        for (PEAAutoChargeVO acnt : billingAccounts) {
+            attemptSeq++;
+
+            Map<String, Object> attemptHisParams = new HashMap<>();
+            attemptHisParams.put("mcustNo", reqVO.getMcustNo());
+            attemptHisParams.put("chargeAmt", chargeAmt);
+            attemptHisParams.put("acntSeq", acnt.getAcntSeq());
+            attemptHisParams.put("bankGbcd", acnt.getBankGbcd());
+            attemptHisParams.put("acntNo", acnt.getAcntNo());
+            attemptHisParams.put("bankAcntNm", acnt.getBankAcntNm());
+
+            try {
+                tossPayment = requestTossBillingPayment(acnt, reqVO, chargeAmt);
+                usedAcnt = acnt;
+                break;
+            } catch (Exception e) {
+                lastFailure = e;
+                attemptHisParams.put("realChrgAmt", 0);
+                attemptHisParams.put("procRstGbcd", PROC_RST_FAIL);
+                attemptHisParams.put("errMsgCntn", e.getMessage());
+                insertAutoChrgHis(attemptHisParams);
+                logger.warn("빌링 결제 실패({}/{}번째 시도, acntSeq: {}), 다음 우선순위 계좌로 재시도 - mcustNo: {}",
+                        attemptSeq, billingAccounts.size(), acnt.getAcntSeq(), reqVO.getMcustNo());
+            }
+        }
+
+        if (tossPayment == null) {
+            String errCd = lastFailure instanceof AutoChargeException
+                    ? ((AutoChargeException) lastFailure).getErrCd()
+                    : "BILLING_ALL_FAILED";
+            String message = String.format(
+                    "등록계좌 %d건 모두 자동충전 결제 실패 (마지막 시도 %d/%d번째, acntSeq=%d) - %s",
+                    billingAccounts.size(), attemptSeq, billingAccounts.size(),
+                    billingAccounts.get(attemptSeq - 1).getAcntSeq(),
+                    lastFailure == null ? "사유 미상" : lastFailure.getMessage());
+            throw new AutoChargeException(errCd, message, lastFailure);
+        }
 
         Map<String, Object> hisParams = new HashMap<>();
         hisParams.put("mcustNo", reqVO.getMcustNo());
         hisParams.put("chargeAmt", chargeAmt);
-        hisParams.put("acntSeq", acntSeq);
-        hisParams.put("bankGbcd", bankGbcd);
-        hisParams.put("acntNo", acntNo);
-        hisParams.put("bankAcntNm", bankAcntNm);
-
-        JSONObject tossPayment;
-        try {
-            tossPayment = requestTossBillingPayment(billingInfo, reqVO, chargeAmt);
-        } catch (Exception e) {
-            hisParams.put("realChrgAmt", 0);
-            hisParams.put("procRstGbcd", PROC_RST_FAIL);
-            hisParams.put("errMsgCntn", e.getMessage());
-            insertAutoChrgHis(hisParams);
-            throw e;
-        }
+        hisParams.put("acntSeq", usedAcnt.getAcntSeq());
+        hisParams.put("bankGbcd", usedAcnt.getBankGbcd());
+        hisParams.put("acntNo", usedAcnt.getAcntNo());
+        hisParams.put("bankAcntNm", usedAcnt.getBankAcntNm());
 
         String paymentKey = (String) tossPayment.get("paymentKey");
         String orderId = (String) tossPayment.get("orderId");
@@ -194,8 +233,8 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         insertAutoChrgHis(hisParams);
 
         PEAAutoChargeResVO resVO = new PEAAutoChargeResVO();
-        resVO.setMcustNo((String) billingInfo.get("mcustNo"));
-        resVO.setBillKey((String) billingInfo.get("billKey"));
+        resVO.setMcustNo(usedAcnt.getMcustNo());
+        resVO.setBillKey(usedAcnt.getBillKey());
         resVO.setPaymentKey(paymentKey);
         resVO.setOrderId(orderId);
         resVO.setStatus((String) tossPayment.get("status"));
@@ -314,9 +353,222 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         return resVO;
     }
 
+    /** 자동충전 설정 조회. */
+    @Override
+    public PEAAutoChrgReqDtlVO getAutoChrgSetting(PEAAutoChargeReq.AutoChrgInquiry reqVO) throws Exception {
+        logger.debug("getAutoChrgSetting start");
+        return peaAutoChargeDAO.selectAutoChrgReqDtl(reqVO.getMcustNo());
+    }
+
+    /** 자동충전 설정. 등록 이력이 없으면 신규 등록, 있으면 AUTO_CHRG_YN=Y로 갱신. */
+    @Override
+    public PEAAutoChrgReqDtlVO setAutoCharge(PEAAutoChargeReq.AutoChrgSet reqVO, HttpServletRequest request) throws Exception {
+        logger.debug("setAutoCharge start");
+
+        if (reqVO.getPty1AcntSeq() == null) {
+            throw new IllegalStateException("1순위 계좌를 선택해야 합니다.");
+        }
+        validateAcntRegistered(reqVO.getMcustNo(), reqVO.getPty1AcntSeq());
+        if (reqVO.getPty2AcntSeq() != null) {
+            validateAcntRegistered(reqVO.getMcustNo(), reqVO.getPty2AcntSeq());
+        }
+
+        PEAAutoChrgReqDtlVO existing = peaAutoChargeDAO.selectAutoChrgReqDtl(reqVO.getMcustNo());
+
+        PEAAutoChrgReqDtlVO reqDtlVO = new PEAAutoChrgReqDtlVO();
+
+
+        reqDtlVO.setMcustNo(reqVO.getMcustNo());
+        reqDtlVO.setAutoChrgYn("Y");
+        reqDtlVO.setPty1AcntSeq(reqVO.getPty1AcntSeq());
+        reqDtlVO.setPty2AcntSeq(reqVO.getPty2AcntSeq());
+        // 임시 확인 TODO 세션 로그인 정보(등록자ID)로 교체 필요. 현재는 임시값.
+        reqDtlVO.setChgpId(reqVO.getMcustNo());
+        reqDtlVO.setChgpIp(request.getRemoteAddr());
+
+        if (existing == null) {
+            reqDtlVO.setRgstId(reqVO.getMcustNo());
+            reqDtlVO.setRgstIp(request.getRemoteAddr());
+            peaAutoChargeDAO.insertAutoChrgReqDtl(reqDtlVO);
+        } else {
+            peaAutoChargeDAO.updateAutoChrgReqDtl(reqDtlVO);
+        }
+
+        logger.debug("setAutoCharge end");
+        return peaAutoChargeDAO.selectAutoChrgReqDtl(reqVO.getMcustNo());
+    }
+
+    /** 자동충전 설정 해제. AUTO_CHRG_YN=N으로 갱신 (1/2순위 계좌는 유지). */
+    @Override
+    public PEAAutoChrgReqDtlVO unsetAutoCharge(PEAAutoChargeReq.AutoChrgUnset reqVO, HttpServletRequest request) throws Exception {
+        logger.debug("unsetAutoCharge start");
+
+        PEAAutoChrgReqDtlVO existing = peaAutoChargeDAO.selectAutoChrgReqDtl(reqVO.getMcustNo());
+        if (existing == null) {
+            throw new IllegalStateException("등록된 자동충전 설정이 없습니다.");
+        }
+
+        existing.setAutoChrgYn("N");
+        // 임시 확인 TODO 세션 로그인 정보(등록자ID)로 교체 필요. 현재는 임시값.
+        existing.setChgpId(reqVO.getMcustNo());
+        existing.setChgpIp(request.getRemoteAddr());
+        peaAutoChargeDAO.updateAutoChrgReqDtl(existing);
+
+        logger.debug("unsetAutoCharge end");
+        return peaAutoChargeDAO.selectAutoChrgReqDtl(reqVO.getMcustNo());
+    }
+
+    /** 예약충전 목록 조회. */
+    @Override
+    public List<PEARsvChrgReqDtlVO> getRsvChrgList(PEAAutoChargeReq.RsvChrgInquiry reqVO) throws Exception {
+        logger.debug("getRsvChrgList start");
+        List<PEARsvChrgReqDtlVO> rsvChrgList = peaAutoChargeDAO.selectRsvChrgReqDtlList(reqVO.getMcustNo());
+        logger.debug("getRsvChrgList end - size: {}", rsvChrgList.size());
+        return rsvChrgList;
+    }
+
+    /** 예약충전 설정. reqSeq 미입력 시 신규 등록(채번), 입력 시 해당 건 수정. */
+    @Override
+    public List<PEARsvChrgReqDtlVO> setRsvCharge(PEAAutoChargeReq.RsvChrgSet reqVO, HttpServletRequest request) throws Exception {
+        logger.debug("setRsvCharge start");
+
+        if (reqVO.getPty1AcntSeq() == null) {
+            throw new IllegalStateException("1순위 계좌를 선택해야 합니다.");
+        }
+        validateAcntRegistered(reqVO.getMcustNo(), reqVO.getPty1AcntSeq());
+        if (reqVO.getPty2AcntSeq() != null) {
+            validateAcntRegistered(reqVO.getMcustNo(), reqVO.getPty2AcntSeq());
+        }
+
+        PEARsvChrgReqDtlVO rsvVO = new PEARsvChrgReqDtlVO();
+        rsvVO.setMcustNo(reqVO.getMcustNo());
+        rsvVO.setPty1AcntSeq(reqVO.getPty1AcntSeq());
+        rsvVO.setPty2AcntSeq(reqVO.getPty2AcntSeq());
+
+        rsvVO.setRsvChrgMthdGbcd(reqVO.getRsvChrgMthdGbcd());
+        rsvVO.setRsvChrgPridGbcd(reqVO.getRsvChrgPridGbcd());
+        rsvVO.setRsvChrgDluGbcd(reqVO.getRsvChrgDluGbcd());
+        rsvVO.setRsvChrgDlu(reqVO.getRsvChrgDlu());
+
+        rsvVO.setRsvBsicAmtGbcd(reqVO.getRsvBsicAmtGbcd());
+        rsvVO.setRsvBsicAmt(reqVO.getRsvBsicAmt());
+        rsvVO.setAcntChrgAmt(reqVO.getAcntChrgAmt());
+        // 임시 확인 TODO 세션 로그인 정보(등록자ID)로 교체 필요. 현재는 임시값.
+        rsvVO.setChgpId(reqVO.getMcustNo());
+        rsvVO.setChgpIp(request.getRemoteAddr());
+
+        if (reqVO.getReqSeq() == null) {
+            Map<String, Object> maxReqSeqMap = peaAutoChargeDAO.selectMaxRsvChrgReqSeq(reqVO.getMcustNo());
+            Number maxReqSeq = maxReqSeqMap == null ? null : (Number) maxReqSeqMap.get("REQ_SEQ");
+            int reqSeq = maxReqSeq == null ? 1 : maxReqSeq.intValue() + 1;
+
+            rsvVO.setReqSeq(reqSeq);
+            rsvVO.setRgstId(reqVO.getMcustNo());
+            rsvVO.setRgstIp(request.getRemoteAddr());
+            peaAutoChargeDAO.insertRsvChrgReqDtl(rsvVO);
+        } else {
+            rsvVO.setReqSeq(reqVO.getReqSeq());
+            int updatedCount = peaAutoChargeDAO.updateRsvChrgReqDtl(rsvVO);
+            if (updatedCount == 0) {
+                logger.warn("수정할 예약충전 건 없음 - mcustNo: {}, reqSeq: {}", reqVO.getMcustNo(), reqVO.getReqSeq());
+                throw new IllegalStateException("해당 예약충전 신청 내역이 존재하지 않습니다.");
+            }
+        }
+
+        logger.debug("setRsvCharge end");
+        return peaAutoChargeDAO.selectRsvChrgReqDtlList(reqVO.getMcustNo());
+    }
+
+    /** 예약충전 설정 해제. 기존 값을 그대로 불러와 DEL_YN만 'Y'로 바꿔서 공용 update로 처리한다. */
+    @Override
+    public List<PEARsvChrgReqDtlVO> unsetRsvCharge(PEAAutoChargeReq.RsvChrgUnset reqVO, HttpServletRequest request) throws Exception {
+        logger.debug("unsetRsvCharge start");
+
+        List<PEARsvChrgReqDtlVO> currentList = peaAutoChargeDAO.selectRsvChrgReqDtlList(reqVO.getMcustNo());
+        PEARsvChrgReqDtlVO existing = currentList.stream()
+                .filter(vo -> reqVO.getReqSeq().equals(vo.getReqSeq()))
+                .findFirst()
+                .orElse(null);
+        if (existing == null) {
+            logger.warn("해제할 예약충전 건 없음 - mcustNo: {}, reqSeq: {}", reqVO.getMcustNo(), reqVO.getReqSeq());
+            throw new IllegalStateException("해당 예약충전 신청 내역이 존재하지 않습니다.");
+        }
+
+        existing.setDelYn("Y");
+        existing.setDelDtm(LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss")));
+        // 임시 확인 TODO 세션 로그인 정보(등록자ID)로 교체 필요. 현재는 임시값.
+        existing.setChgpId(reqVO.getMcustNo());
+        existing.setChgpIp(request.getRemoteAddr());
+        peaAutoChargeDAO.updateRsvChrgReqDtl(existing);
+
+        logger.debug("unsetRsvCharge end");
+        return peaAutoChargeDAO.selectRsvChrgReqDtlList(reqVO.getMcustNo());
+    }
+
+    /** 포인트 사용 우선순위 선택지 + 고객의 현재 선택 여부 조회. */
+    @Override
+    public List<PEAPntPriorityVO> getPntPriorityList(PEAAutoChargeReq.PntPriorityInquiry reqVO) throws Exception {
+        logger.debug("getPntPriorityList start");
+        List<PEAPntPriorityVO> priorityList = peaAutoChargeDAO.selectPntPriorityList(reqVO.getMcustNo());
+        logger.debug("getPntPriorityList end - size: {}", priorityList.size());
+        return priorityList;
+    }
+
+    /** 포인트 사용 우선순위 설정. 값이 실제로 바뀐 경우에만 갱신 + 변경이력을 남긴다. */
+    @Override
+    public List<PEAPntPriorityVO> setPntPriority(PEAAutoChargeReq.PntPrioritySet reqVO, HttpServletRequest request) throws Exception {
+        logger.debug("setPntPriority start");
+
+        String currentPntTypeGbcd = peaAutoChargeDAO.selectCustPntTypeGbcd(reqVO.getMcustNo());
+        if (reqVO.getPntTypeGbcd().equals(currentPntTypeGbcd)) {
+            logger.info("포인트 우선순위 변경 없음(동일 값) - mcustNo: {}, pntTypeGbcd: {}", reqVO.getMcustNo(), reqVO.getPntTypeGbcd());
+            return peaAutoChargeDAO.selectPntPriorityList(reqVO.getMcustNo());
+        }
+
+        PEAPntInfVO pntInfVO = new PEAPntInfVO();
+        pntInfVO.setMcustNo(reqVO.getMcustNo());
+        pntInfVO.setPntTypeGbcd(reqVO.getPntTypeGbcd());
+        // 임시 확인 TODO 세션 로그인 정보(등록자ID)로 교체 필요. 현재는 임시값.
+        pntInfVO.setChgpId(reqVO.getMcustNo());
+        pntInfVO.setChgpIp(request.getRemoteAddr());
+
+        int updatedCount = peaAutoChargeDAO.updatePntInfPntType(pntInfVO);
+        if (updatedCount == 0) {
+            logger.warn("포인트 현황 정보 없는 고객의 우선순위 설정 시도 - mcustNo: {}", reqVO.getMcustNo());
+            throw new IllegalStateException("포인트 현황 정보가 없는 고객입니다.");
+        }
+
+        PEAPntPrtyChgHisVO hisVO = new PEAPntPrtyChgHisVO();
+        hisVO.setMcustNo(reqVO.getMcustNo());
+        hisVO.setPntTypeGbcd(reqVO.getPntTypeGbcd());
+        hisVO.setRgstId(reqVO.getMcustNo());
+        hisVO.setRgstIp(request.getRemoteAddr());
+        hisVO.setChgpId(reqVO.getMcustNo());
+        hisVO.setChgpIp(request.getRemoteAddr());
+        peaAutoChargeDAO.insertPntPrtyChgHis(hisVO);
+
+        logger.info("포인트 우선순위 변경 완료 - mcustNo: {}, pntTypeGbcd: {}", reqVO.getMcustNo(), reqVO.getPntTypeGbcd());
+
+        logger.debug("setPntPriority end");
+        return peaAutoChargeDAO.selectPntPriorityList(reqVO.getMcustNo());
+    }
+
+    /** 고객별 등록계좌 목록 조회. */
+    @Override
+    public List<PEAAutoChargeVO> getChrgAcntList(PEAAutoChargeReq.ChrgAcntInquiry reqVO) throws Exception {
+        logger.debug("getChrgAcntList start");
+
+        PEAAutoChargeVO filter = new PEAAutoChargeVO();
+        filter.setMcustNo(reqVO.getMcustNo());
+
+        List<PEAAutoChargeVO> acntList = peaAutoChargeDAO.selectChrgAcntList(filter);
+        logger.debug("getChrgAcntList end - size: {}", acntList.size());
+        return acntList;
+    }
+
     /**
      * 토스 결제 취소 요청.
-     * 참조: https://docs.tosspayments.com/guides/v2/cancel-payment
+     * guides/v2/cancel-payment
      */
     private JSONObject requestTossPaymentCancel(String paymentKey, String cancelReason) throws Exception {
         String secretKey = System.getenv(TOSS_SECRET_KEY_ENV);
@@ -331,7 +583,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
 
         String encodedPaymentKey = URLEncoder.encode(paymentKey, StandardCharsets.UTF_8);
         JSONObject responseBody = postJson(
-                TOSS_PAYMENT_URL + encodedPaymentKey + "/cancel",
+                tossApiHost + PAYMENT_PATH + encodedPaymentKey + "/cancel",
                 secretKey,
                 requestBody);
 
@@ -347,42 +599,49 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
     }
 
     /**
-     * 등록 계좌의 빌링키 조회 및 검증.
+     * 자동충전 1/2순위 계좌로 지정하려는 acntSeq가 실제 등록된 계좌(AP_CUST_CHRG_ACNT_MNG)인지 확인한다.
+     * 등록되지 않은 계좌면 예외를 던진다.
+     */
+    private void validateAcntRegistered(String mcustNo, Integer acntSeq) {
+        PEAAutoChargeVO filter = new PEAAutoChargeVO();
+        filter.setMcustNo(mcustNo);
+        filter.setAcntSeq(acntSeq);
+
+        List<PEAAutoChargeVO> acntList = peaAutoChargeDAO.selectChrgAcntList(filter);
+        if (acntList == null || acntList.isEmpty()) {
+            logger.warn("등록되지 않은 계좌로 자동충전 설정 시도 - mcustNo: {}, acntSeq: {}", mcustNo, acntSeq);
+            throw new IllegalStateException("등록되지 않은 계좌입니다. acntSeq: " + acntSeq);
+        }
+    }
+
+    /**
+     * 등록 계좌(1순위/2순위)의 빌링키 조회 및 검증. 1순위, 2순위 순으로 정렬되어 반환된다.
      * 계좌 미등록 또는 빌링키가 없으면 예외를 던진다.
      */
-    private Map<String, Object> validationBillingKey(String mcustNo) {
+    private List<PEAAutoChargeVO> validationBillingKey(String mcustNo) {
         if (mcustNo == null || mcustNo.isEmpty()) {
             logger.warn("빌링키 조회 요청값 없음");
             throw new IllegalStateException("등록된 계좌 또는 빌링키가 존재하지 않습니다.");
         }
 
-        PEAAutoChargeVO acntVO = peaAutoChargeDAO.selectBillingKey(mcustNo);
-        if (acntVO == null || acntVO.getBillKey() == null || acntVO.getBillKey().isEmpty()) {
+        List<PEAAutoChargeVO> acntList = peaAutoChargeDAO.selectBillingKey(mcustNo);
+        if (acntList == null || acntList.isEmpty()) {
             logger.warn("등록된 계좌/빌링키 없음 - mcustNo: {}", mcustNo);
             throw new IllegalStateException("등록된 계좌 또는 빌링키가 존재하지 않습니다.");
         }
 
-        Map<String, Object> billingInfo = new HashMap<>();
-        billingInfo.put("mcustNo", acntVO.getMcustNo());
-        billingInfo.put("customerKey", acntVO.getCustKey());
-        billingInfo.put("billKey", acntVO.getBillKey());
-        billingInfo.put("bankGbcd", acntVO.getBankGbcd());
-        billingInfo.put("acntSeq", acntVO.getAcntSeq());
-        billingInfo.put("acntNo", acntVO.getAcntNo());
-        billingInfo.put("bankAcntNm", acntVO.getBankAcntNm());
-
-        logger.info("빌링키 조회 완료 - mcustNo: {}", mcustNo);
-        return billingInfo;
+        logger.info("빌링키 조회 완료 - mcustNo: {}, 등록계좌 수: {}", mcustNo, acntList.size());
+        return acntList;
     }
 
     /**
      * 토스 빌링키 자동결제 요청.
      * 참조: https://docs.tosspayments.com/guides/v2/billing/integration-api
      */
-    private JSONObject requestTossBillingPayment(Map<String, Object> billingInfo, PEAAutoChargeReq.Charge reqVO, int chargeAmt)
+    private JSONObject requestTossBillingPayment(PEAAutoChargeVO billingInfo, PEAAutoChargeReq.Charge reqVO, int chargeAmt)
             throws Exception {
-        String billKey = (String) billingInfo.get("billKey");
-        String customerKey = (String) billingInfo.get("customerKey");
+        String billKey = billingInfo.getBillKey();
+        String customerKey = billingInfo.getCustKey();
 
         if (billKey == null || billKey.isEmpty()) {
             throw new IllegalStateException("토스 빌링키가 없습니다.");
@@ -409,7 +668,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
 
         String encodedBillKey = URLEncoder.encode(billKey, StandardCharsets.UTF_8);
         JSONObject responseBody = postJson(
-                TOSS_BILLING_PAYMENT_URL + encodedBillKey,
+                tossApiHost + BILLING_PAYMENT_PATH + encodedBillKey,
                 secretKey,
                 requestBody);
 

@@ -3,10 +3,15 @@ package hmmbl.pe.pea.web;
 import hmmbl.pe.pea.service.PEAAutoChargeService;
 import hmmbl.pe.pea.vo.PEAAutoChargeReq;
 import hmmbl.pe.pea.vo.PEAAutoChargeResVO;
+import hmmbl.pe.pea.vo.PEAAutoChargeVO;
+import hmmbl.pe.pea.vo.PEAAutoChrgReqDtlVO;
+import hmmbl.pe.pea.vo.PEAPntPriorityVO;
+import hmmbl.pe.pea.vo.PEARsvChrgReqDtlVO;
 import hmfrnt.web.ResultData;
 import hmfrnt.web.BaseController;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Controller;
@@ -18,6 +23,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseBody;
 
 import javax.servlet.http.HttpServletRequest;
+import java.util.List;
 
 /**
  * 자동충전 결제 Controller.
@@ -25,15 +31,12 @@ import javax.servlet.http.HttpServletRequest;
 @Tag(name = "자동충전 결제", description = "OTC 승인 서버 연동 자동충전 결제 API")
 @Controller
 @RequestMapping("/pe/pea")
+@RequiredArgsConstructor
 public class PEAAutoChargeController extends BaseController {
 
     private static final Logger logger = LoggerFactory.getLogger(PEAAutoChargeController.class);
 
     private final PEAAutoChargeService peaAutoChargeService;
-
-    public PEAAutoChargeController(PEAAutoChargeService peaAutoChargeService) {
-        this.peaAutoChargeService = peaAutoChargeService;
-    }
 
     /** 빌링키 발급 및 저장. 토스 인증 완료 후 authKey + customerKey로 billingKey를 발급받아 DB에 저장한다. */
     @Operation(summary = "빌링키 발급", description = "토스 계좌 인증 완료 후 billingKey를 발급받아 저장한다.")
@@ -67,6 +70,129 @@ public class PEAAutoChargeController extends BaseController {
         } catch (Exception e) {
             logger.error("자동충전 결제 취소 실패 - mcustNo: {}", reqVO.getMcustNo(), e);
             return ResultData.fail(e.getMessage());
+        }
+    }
+
+    /** 자동충전 설정 조회. */
+    @Operation(summary = "자동충전 설정 조회", description = "고객의 자동충전 설정(사용여부, 1/2순위 계좌)을 조회한다.")
+    @RequestMapping(value = "/autoChargeInquiry.nhd", method = RequestMethod.POST)
+    @ResponseBody
+    public ResultData<PEAAutoChrgReqDtlVO> getAutoChrgSetting(@RequestBody PEAAutoChargeReq.AutoChrgInquiry reqVO) {
+        try {
+            return ResultData.success(peaAutoChargeService.getAutoChrgSetting(reqVO));
+        } catch (Exception e) {
+            logger.error("자동충전 설정 조회 실패 - mcustNo: {}", reqVO.getMcustNo(), e);
+            return ResultData.fail(e.getMessage());
+        }
+    }
+
+    /** 자동충전 설정. */
+    @Operation(summary = "자동충전 설정", description = "고객의 자동충전을 활성화하고 1/2순위 계좌를 등록한다.")
+    @RequestMapping(value = "/autoChargeSet.nhd", method = RequestMethod.POST)
+    @ResponseBody
+    public ResultData<PEAAutoChrgReqDtlVO> setAutoCharge(@RequestBody PEAAutoChargeReq.AutoChrgSet reqVO, HttpServletRequest request) {
+        try {
+            return ResultData.success(peaAutoChargeService.setAutoCharge(reqVO, request));
+        } catch (Exception e) {
+            logger.error("자동충전 설정 실패 - mcustNo: {}", reqVO.getMcustNo(), e);
+            return ResultData.fail(e.getMessage());
+        }
+    }
+
+    /** 자동충전 설정 해제. */
+    @Operation(summary = "자동충전 설정 해제", description = "고객의 자동충전을 비활성화한다 (1/2순위 계좌는 유지).")
+    @RequestMapping(value = "/autoChargeUnset.nhd", method = RequestMethod.POST)
+    @ResponseBody
+    public ResultData<PEAAutoChrgReqDtlVO> unsetAutoCharge(@RequestBody PEAAutoChargeReq.AutoChrgUnset reqVO, HttpServletRequest request) {
+        try {
+            return ResultData.success(peaAutoChargeService.unsetAutoCharge(reqVO, request));
+        } catch (Exception e) {
+            logger.error("자동충전 설정 해제 실패 - mcustNo: {}", reqVO.getMcustNo(), e);
+            return ResultData.fail(e.getMessage());
+        }
+    }
+
+    /** 예약충전 목록 조회. */
+    @Operation(summary = "예약충전 목록", description = "고객의 예약충전 신청 내역 목록을 조회한다.")
+    @RequestMapping(value = "/rsvChargeList.nhd", method = RequestMethod.POST)
+    @ResponseBody
+    public ResultData<List<PEARsvChrgReqDtlVO>> getRsvChrgList(@RequestBody PEAAutoChargeReq.RsvChrgInquiry reqVO) {
+        try {
+            return ResultData.success(peaAutoChargeService.getRsvChrgList(reqVO));
+        } catch (Exception e) {
+            logger.error("예약충전 목록 조회 실패 - mcustNo: {}", reqVO.getMcustNo(), e);
+            return ResultData.fail(e.getMessage());
+        }
+    }
+
+    /** 예약충전 설정. */
+    @Operation(summary = "예약충전 설정", description = "예약충전을 신규 등록한다.")
+    @RequestMapping(value = "/rsvChargeSet.nhd", method = RequestMethod.POST)
+    @ResponseBody
+    public ResultData<List<PEARsvChrgReqDtlVO>> setRsvCharge(@RequestBody PEAAutoChargeReq.RsvChrgSet reqVO, HttpServletRequest request) {
+        try {
+            return ResultData.success(peaAutoChargeService.setRsvCharge(reqVO, request));
+        } catch (Exception e) {
+            logger.error("예약충전 설정 실패 - mcustNo: {}", reqVO.getMcustNo(), e);
+            return ResultData.fail(e.getMessage());
+        }
+    }
+
+    /** 예약충전 설정 해제. */
+    @Operation(summary = "예약충전 설정 해제", description = "reqSeq에 해당하는 예약충전 건을 해제(삭제)한다.")
+    @RequestMapping(value = "/rsvChargeUnset.nhd", method = RequestMethod.POST)
+    @ResponseBody
+    public ResultData<List<PEARsvChrgReqDtlVO>> unsetRsvCharge(@RequestBody PEAAutoChargeReq.RsvChrgUnset reqVO, HttpServletRequest request) {
+        try {
+            return ResultData.success(peaAutoChargeService.unsetRsvCharge(reqVO, request));
+        } catch (Exception e) {
+            logger.error("예약충전 설정 해제 실패 - mcustNo: {}", reqVO.getMcustNo(), e);
+            return ResultData.fail(e.getMessage());
+        }
+    }
+
+    /** 포인트 사용 우선순위 조회. */
+    @Operation(summary = "포인트 우선순위 조회", description = "포인트유형(일반/충전) 선택지와 고객의 현재 선택값을 조회한다.")
+    @RequestMapping(value = "/pntPriorityInquiry.nhd", method = RequestMethod.POST)
+    @ResponseBody
+    public ResultData<List<PEAPntPriorityVO>> getPntPriorityList(@RequestBody PEAAutoChargeReq.PntPriorityInquiry reqVO) {
+        try {
+            ResultData<List<PEAPntPriorityVO>> result = ResultData.success(peaAutoChargeService.getPntPriorityList(reqVO));
+            return result;
+        } catch (Exception e) {
+            logger.error("포인트 우선순위 조회 실패 - mcustNo: {}", reqVO.getMcustNo(), e);
+            ResultData<List<PEAPntPriorityVO>> result = ResultData.fail(e.getMessage());
+            return result;
+        }
+    }
+
+    /** 포인트 사용 우선순위 설정. */
+    @Operation(summary = "포인트 우선순위 설정", description = "고객의 포인트 사용 우선순위(일반/충전)를 변경한다.")
+    @RequestMapping(value = "/pntPrioritySet.nhd", method = RequestMethod.POST)
+    @ResponseBody
+    public ResultData<List<PEAPntPriorityVO>> setPntPriority(@RequestBody PEAAutoChargeReq.PntPrioritySet reqVO, HttpServletRequest request) {
+        try {
+            ResultData<List<PEAPntPriorityVO>> result = ResultData.success(peaAutoChargeService.setPntPriority(reqVO, request));
+            return result;
+        } catch (Exception e) {
+            logger.error("포인트 우선순위 설정 실패 - mcustNo: {}", reqVO.getMcustNo(), e);
+            ResultData<List<PEAPntPriorityVO>> result = ResultData.fail(e.getMessage());
+            return result;
+        }
+    }
+
+    /** 등록계좌 목록 조회. */
+    @Operation(summary = "등록계좌 목록", description = "고객이 등록한 자동충전용 계좌 목록을 조회한다.")
+    @RequestMapping(value = "/chrgAcntList.nhd", method = RequestMethod.POST)
+    @ResponseBody
+    public ResultData<List<PEAAutoChargeVO>> getChrgAcntList(@RequestBody PEAAutoChargeReq.ChrgAcntInquiry reqVO) {
+        try {
+            ResultData<List<PEAAutoChargeVO>> result = ResultData.success(peaAutoChargeService.getChrgAcntList(reqVO));
+            return result;
+        } catch (Exception e) {
+            logger.error("등록계좌 목록 조회 실패 - mcustNo: {}", reqVO.getMcustNo(), e);
+            ResultData<List<PEAAutoChargeVO>> result = ResultData.fail(e.getMessage());
+            return result;
         }
     }
 

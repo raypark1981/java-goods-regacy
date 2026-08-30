@@ -15,8 +15,17 @@ public class PEAAutoChrgReqDtlVO extends BaseVo {
 
     private String mcustNo;       // 통합고객번호
     private String autoChrgYn;    // 자동충전여부 (Y/N)
-    private Integer pty1AcntSeq;  // 1순위계좌순번
-    private Integer pty2AcntSeq;  // 2순위계좌순번
+
+    private Integer pty1AcntSeq;    // 1순위계좌순번
+    private String pty1BankGbcd;    // 1순위계좌 은행구분코드
+    private String pty1BankAcntNm;  // 1순위계좌 은행계좌이름
+    private String pty1AcntNo;      // 1순위계좌 계좌번호
+
+    private Integer pty2AcntSeq;    // 2순위계좌순번
+    private String pty2BankGbcd;    // 2순위계좌 은행구분코드
+    private String pty2BankAcntNm;  // 2순위계좌 은행계좌이름
+    private String pty2AcntNo;      // 2순위계좌 계좌번호
+
     private String rgstId;        // 등록자ID
     private String rgstIp;        // 등록자IP
     private String chgpId;        // 변경자ID

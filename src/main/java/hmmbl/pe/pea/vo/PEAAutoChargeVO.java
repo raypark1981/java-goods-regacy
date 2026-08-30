@@ -1,5 +1,6 @@
 package hmmbl.pe.pea.vo;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import hmfrnt.web.BaseVo;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Getter;
@@ -18,6 +19,7 @@ public class PEAAutoChargeVO extends BaseVo {
     @Schema(description = "토스 customerKey", example = "customer_A1B2C3D4E5F6")
     private String custKey;
 
+    @JsonIgnore  // billingKey 외부 응답 노출 금지
     @Schema(description = "토스 빌링키", hidden = true)
     private String billKey;
 

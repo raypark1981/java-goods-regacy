@@ -75,19 +75,23 @@
     <select id="selectBillingKey" parameterType="String" resultType="hmmbl.pe.pea.vo.PEAAutoChargeVO">
         /* PEAAutoChargeDAO.selectBillingKey */
         SELECT
-            MCUST_NO    AS mcustNo
-          , CUST_KEY    AS custKey
-          , BILL_KEY    AS billKey
-          , BANK_GBCD   AS bankGbcd
-          , ACNT_SEQ    AS acntSeq
-          , ACNT_NO     AS acntNo
+            a.MCUST_NO     AS mcustNo
+          , a.CUST_KEY     AS custKey
+          , a.BILL_KEY     AS billKey
+          , a.BANK_GBCD    AS bankGbcd
+          , a.ACNT_SEQ     AS acntSeq
+          , a.ACNT_NO      AS acntNo
+          , a.BANK_ACNT_NM AS bankAcntNm
         FROM
-            AP_CUST_CHRG_ACNT_MNG
+            AP_CUST_AUTO_CHRG_REQ_DTL d
+        JOIN
+            AP_CUST_CHRG_ACNT_MNG a
+            ON a.MCUST_NO = d.MCUST_NO
+           AND a.ACNT_SEQ IN (d.PTY1_ACNT_SEQ, d.PTY2_ACNT_SEQ)
         WHERE
-            MCUST_NO = #{mcustNo}
+            d.MCUST_NO = #{mcustNo}
         ORDER BY
-            LVL_PRTY ASC
-        FETCH FIRST 1 ROWS ONLY
+            CASE a.ACNT_SEQ WHEN d.PTY1_ACNT_SEQ THEN 1 ELSE 2 END
     </select>
 
     <select id="selectMaxAcntSeq" parameterType="String" resultType="java.util.Map">
@@ -123,6 +127,45 @@
           , TO_CHAR(SYSDATE, 'YYYYMMDDHH24MISS')
         )
     </insert>
+
+    <select id="selectAutoChrgReqDtl" parameterType="String" resultType="hmmbl.pe.pea.vo.PEAAutoChrgReqDtlVO">
+        /* PEAAutoChargeDAO.selectAutoChrgReqDtl */
+        SELECT
+            d.MCUST_NO      AS mcustNo
+          , d.AUTO_CHRG_YN  AS autoChrgYn
+          , d.PTY1_ACNT_SEQ AS pty1AcntSeq
+          , a1.BANK_GBCD    AS pty1BankGbcd
+          , a1.BANK_ACNT_NM AS pty1BankAcntNm
+          , a1.ACNT_NO      AS pty1AcntNo
+          , d.PTY2_ACNT_SEQ AS pty2AcntSeq
+          , a2.BANK_GBCD    AS pty2BankGbcd
+          , a2.BANK_ACNT_NM AS pty2BankAcntNm
+          , a2.ACNT_NO      AS pty2AcntNo
+        FROM
+            AP_CUST_AUTO_CHRG_REQ_DTL d
+        LEFT JOIN
+            AP_CUST_CHRG_ACNT_MNG a1
+            ON a1.MCUST_NO = d.MCUST_NO AND a1.ACNT_SEQ = d.PTY1_ACNT_SEQ
+        LEFT JOIN
+            AP_CUST_CHRG_ACNT_MNG a2
+            ON a2.MCUST_NO = d.MCUST_NO AND a2.ACNT_SEQ = d.PTY2_ACNT_SEQ
+        WHERE
+            d.MCUST_NO = #{mcustNo}
+    </select>
+
+    <update id="updateAutoChrgReqDtl" parameterType="hmmbl.pe.pea.vo.PEAAutoChrgReqDtlVO">
+        /* PEAAutoChargeDAO.updateAutoChrgReqDtl */
+        UPDATE AP_CUST_AUTO_CHRG_REQ_DTL
+        SET
+            AUTO_CHRG_YN  = #{autoChrgYn}
+          , PTY1_ACNT_SEQ = #{pty1AcntSeq}
+          , PTY2_ACNT_SEQ = #{pty2AcntSeq}
+          , CHGP_ID       = #{chgpId}
+          , CHGP_IP       = #{chgpIp}
+          , CHG_DTM       = TO_CHAR(SYSDATE, 'YYYYMMDDHH24MISS')
+        WHERE
+            MCUST_NO = #{mcustNo}
+    </update>
 
     <insert id="insertPntAutoChrgHis" parameterType="hmmbl.pe.pea.vo.PEAPntAutoChrgHisVO">
         /* PEAAutoChargeDAO.insertPntAutoChrgHis */
@@ -303,18 +346,16 @@
         /* PEAAutoChargeDAO.insertRsvChrgReqDtl */
         INSERT INTO AP_CUST_RSV_CHRG_REQ_DTL (
             MCUST_NO
-          , SEQ_NO
-          , PNT_ACNT_GCD
-          , PNT_ACNT_SNO
+          , REQ_SEQ
+          , PTY1_ACNT_SEQ
+          , PTY2_ACNT_SEQ
           , RSV_CHRG_MTHD_GBCD
-          , RSV_CHRG_PRD_GCD
-          , RSV_ORG_DUJ_GBCD
-          , RSV_CHRG_DUJ
-          , RSV_BSC_AMT_GBCD
-          , RSV_BSC_AMT
+          , RSV_CHRG_PRID_GBCD
+          , RSV_CHRG_DLU_GBCD
+          , RSV_CHRG_DLU
+          , RSV_BSIC_AMT_GBCD
+          , RSV_BSIC_AMT
           , ACNT_CHRG_AMT
-          , DSL_YN
-          , DEL_DTM
           , RGST_ID
           , RGST_IP
           , REG_DTM
@@ -323,18 +364,16 @@
           , CHG_DTM
         ) VALUES (
             #{mcustNo}
-          , AP_CUST_RSV_CHRG_REQ_DTL_SEQ.NEXTVAL
-          , #{pntAcntGcd}
-          , #{pntAcntSno}
+          , #{reqSeq}
+          , #{pty1AcntSeq, jdbcType=NUMERIC}
+          , #{pty2AcntSeq, jdbcType=NUMERIC}
           , #{rsvChrgMthdGbcd}
-          , #{rsvChrgPrdGcd}
-          , #{rsvOrgDujGbcd}
-          , #{rsvChrgDuj}
-          , #{rsvBscAmtGbcd}
-          , #{rsvBscAmt}
+          , #{rsvChrgPridGbcd}
+          , #{rsvChrgDluGbcd, jdbcType=VARCHAR}
+          , #{rsvChrgDlu, jdbcType=VARCHAR}
+          , #{rsvBsicAmtGbcd, jdbcType=VARCHAR}
+          , #{rsvBsicAmt}
           , #{acntChrgAmt}
-          , #{dslYn}
-          , #{delDtm}
           , #{rgstId}
           , #{rgstIp}
           , TO_CHAR(SYSDATE, 'YYYYMMDDHH24MISS')
@@ -343,6 +382,74 @@
           , TO_CHAR(SYSDATE, 'YYYYMMDDHH24MISS')
         )
     </insert>
+
+    <select id="selectMaxRsvChrgReqSeq" parameterType="String" resultType="java.util.Map">
+        /* PEAAutoChargeDAO.selectMaxRsvChrgReqSeq */
+        SELECT MAX(REQ_SEQ) AS REQ_SEQ
+        FROM AP_CUST_RSV_CHRG_REQ_DTL
+        WHERE MCUST_NO = #{mcustNo}
+    </select>
+
+    <select id="selectRsvChrgReqDtlList" parameterType="String" resultType="hmmbl.pe.pea.vo.PEARsvChrgReqDtlVO">
+        /* PEAAutoChargeDAO.selectRsvChrgReqDtlList */
+        SELECT
+            d.MCUST_NO          AS mcustNo
+          , d.REQ_SEQ            AS reqSeq
+          , d.PTY1_ACNT_SEQ      AS pty1AcntSeq
+          , a1.BANK_GBCD         AS pty1BankGbcd
+          , a1.BANK_ACNT_NM      AS pty1BankAcntNm
+          , a1.ACNT_NO           AS pty1AcntNo
+          , d.PTY2_ACNT_SEQ      AS pty2AcntSeq
+          , a2.BANK_GBCD         AS pty2BankGbcd
+          , a2.BANK_ACNT_NM      AS pty2BankAcntNm
+          , a2.ACNT_NO           AS pty2AcntNo
+          , d.RSV_CHRG_MTHD_GBCD AS rsvChrgMthdGbcd
+          , d.RSV_CHRG_PRID_GBCD AS rsvChrgPridGbcd
+          , d.RSV_CHRG_DLU_GBCD  AS rsvChrgDluGbcd
+          , d.RSV_CHRG_DLU       AS rsvChrgDlu
+          , d.RSV_BSIC_AMT_GBCD  AS rsvBsicAmtGbcd
+          , d.RSV_BSIC_AMT       AS rsvBsicAmt
+          , d.ACNT_CHRG_AMT      AS acntChrgAmt
+          , d.DEL_YN             AS delYn
+          , d.REG_DTM            AS regDtm
+          , d.CHG_DTM            AS chgDtm
+        FROM
+            AP_CUST_RSV_CHRG_REQ_DTL d
+        LEFT JOIN
+            AP_CUST_CHRG_ACNT_MNG a1
+            ON a1.MCUST_NO = d.MCUST_NO AND a1.ACNT_SEQ = d.PTY1_ACNT_SEQ
+        LEFT JOIN
+            AP_CUST_CHRG_ACNT_MNG a2
+            ON a2.MCUST_NO = d.MCUST_NO AND a2.ACNT_SEQ = d.PTY2_ACNT_SEQ
+        WHERE
+            d.MCUST_NO = #{mcustNo}
+            AND (d.DEL_YN IS NULL OR d.DEL_YN != 'Y')
+        ORDER BY
+            d.REQ_SEQ ASC
+    </select>
+
+    <update id="updateRsvChrgReqDtl" parameterType="hmmbl.pe.pea.vo.PEARsvChrgReqDtlVO">
+        /* PEAAutoChargeDAO.updateRsvChrgReqDtl */
+        UPDATE AP_CUST_RSV_CHRG_REQ_DTL
+        SET
+            PTY1_ACNT_SEQ      = #{pty1AcntSeq, jdbcType=NUMERIC}
+          , PTY2_ACNT_SEQ      = #{pty2AcntSeq, jdbcType=NUMERIC}
+          , RSV_CHRG_MTHD_GBCD = #{rsvChrgMthdGbcd}
+          , RSV_CHRG_PRID_GBCD = #{rsvChrgPridGbcd}
+          , RSV_CHRG_DLU_GBCD  = #{rsvChrgDluGbcd, jdbcType=VARCHAR}
+          , RSV_CHRG_DLU       = #{rsvChrgDlu, jdbcType=VARCHAR}
+          , RSV_BSIC_AMT_GBCD  = #{rsvBsicAmtGbcd, jdbcType=VARCHAR}
+          , RSV_BSIC_AMT       = #{rsvBsicAmt}
+          , ACNT_CHRG_AMT      = #{acntChrgAmt}
+          , DEL_YN             = #{delYn, jdbcType=VARCHAR}
+          , DEL_DTM            = #{delDtm, jdbcType=VARCHAR}
+          , CHGP_ID            = #{chgpId}
+          , CHGP_IP            = #{chgpIp}
+          , CHG_DTM            = TO_CHAR(SYSDATE, 'YYYYMMDDHH24MISS')
+        WHERE
+            MCUST_NO = #{mcustNo}
+            AND REQ_SEQ = #{reqSeq}
+    </update>
 
     <select id="selectMaxChargeAmt" resultType="int">
         /* PEAAutoChargeDAO.selectMaxChargeAmt */
@@ -360,7 +467,7 @@
           , REAL_CHRG_AMT AS realChrgAmt
           , ACNT_SEQ      AS acntSeq
           , BANK_GBCD     AS bankGbcd
-          , ACNT_NO       AS acntNo
+              , ACNT_NO       AS acntNo
           , BANK_ACNT_NM  AS bankAcntNm
         FROM
             AP_CUST_PNT_AUTO_CHRG_HIS
@@ -371,5 +478,47 @@
             EXEC_DTM DESC
         FETCH FIRST 1 ROWS ONLY
     </select>
+
+    <select id="selectCustPntTypeGbcd" parameterType="String" resultType="String">
+        /* PEAAutoChargeDAO.selectCustPntTypeGbcd */
+        SELECT PNT_TYPE_GBCD
+        FROM AP_CUST_PNT_INF
+        WHERE MCUST_NO = #{mcustNo}
+    </select>
+
+    <select id="selectPntPriorityList" parameterType="String" resultType="hmmbl.pe.pea.vo.PEAPntPriorityVO">
+        /* PEAAutoChargeDAO.selectPntPriorityList */
+        SELECT
+            B.CD                                                      AS pntTypeGbcd
+          , B.CD_NM                                                    AS pntTypeNm
+          , CASE WHEN B.CD = NVL(C.PNT_TYPE_GBCD, '01') THEN 'Y' ELSE 'N' END AS selectedYn
+        FROM
+            CM_CSF_CD_MST A
+        JOIN
+            CM_CD_MST B
+            ON A.CSF_CD = B.CSF_CD
+        LEFT JOIN
+            AP_CUST_PNT_INF C
+            ON C.MCUST_NO = #{mcustNo}
+        WHERE
+            A.CSF_CD = 'PNT_TYPE_GBCD'
+            AND A.USE_YN = 'Y'
+            AND B.USE_YN = 'Y'
+        ORDER BY
+            CASE WHEN B.CD = NVL(C.PNT_TYPE_GBCD, '01') THEN 0 ELSE 1 END ASC
+          , B.CD ASC
+    </select>
+
+    <update id="updatePntInfPntType" parameterType="hmmbl.pe.pea.vo.PEAPntInfVO">
+        /* PEAAutoChargeDAO.updatePntInfPntType */
+        UPDATE AP_CUST_PNT_INF
+        SET
+            PNT_TYPE_GBCD = #{pntTypeGbcd}
+          , CHGP_ID       = #{chgpId}
+          , CHGP_IP       = #{chgpIp}
+          , CHG_DTM       = TO_CHAR(SYSDATE, 'YYYYMMDDHH24MISS')
+        WHERE
+            MCUST_NO = #{mcustNo}
+    </update>
 
 </mapper>

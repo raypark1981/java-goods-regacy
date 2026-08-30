@@ -2,8 +2,13 @@ package hmmbl.pe.pea.service;
 
 import hmmbl.pe.pea.vo.PEAAutoChargeReq;
 import hmmbl.pe.pea.vo.PEAAutoChargeResVO;
+import hmmbl.pe.pea.vo.PEAAutoChargeVO;
+import hmmbl.pe.pea.vo.PEAAutoChrgReqDtlVO;
+import hmmbl.pe.pea.vo.PEAPntPriorityVO;
+import hmmbl.pe.pea.vo.PEARsvChrgReqDtlVO;
 
 import javax.servlet.http.HttpServletRequest;
+import java.util.List;
 
 public interface PEAAutoChargeService {
 
@@ -15,4 +20,31 @@ public interface PEAAutoChargeService {
 
     /** 자동충전 결제 취소 요청. NICE 포인트 충전 실패 시 토스 결제를 취소한다. */
     PEAAutoChargeResVO cancelAutoCharge(PEAAutoChargeReq.Cancel reqVO) throws Exception;
+
+    /** 자동충전 설정 조회. 등록 이력이 없으면 null. */
+    PEAAutoChrgReqDtlVO getAutoChrgSetting(PEAAutoChargeReq.AutoChrgInquiry reqVO) throws Exception;
+
+    /** 자동충전 설정. 등록 이력이 없으면 신규 등록, 있으면 AUTO_CHRG_YN=Y로 갱신. */
+    PEAAutoChrgReqDtlVO setAutoCharge(PEAAutoChargeReq.AutoChrgSet reqVO, HttpServletRequest request) throws Exception;
+
+    /** 자동충전 설정 해제. AUTO_CHRG_YN=N으로 갱신 (1/2순위 계좌는 유지). */
+    PEAAutoChrgReqDtlVO unsetAutoCharge(PEAAutoChargeReq.AutoChrgUnset reqVO, HttpServletRequest request) throws Exception;
+
+    /** 예약충전 목록 조회. */
+    List<PEARsvChrgReqDtlVO> getRsvChrgList(PEAAutoChargeReq.RsvChrgInquiry reqVO) throws Exception;
+
+    /** 예약충전 설정(신규 등록). 등록 후 갱신된 목록을 반환한다. */
+    List<PEARsvChrgReqDtlVO> setRsvCharge(PEAAutoChargeReq.RsvChrgSet reqVO, HttpServletRequest request) throws Exception;
+
+    /** 예약충전 설정 해제. reqSeq 건을 소프트 삭제하고 갱신된 목록을 반환한다. */
+    List<PEARsvChrgReqDtlVO> unsetRsvCharge(PEAAutoChargeReq.RsvChrgUnset reqVO, HttpServletRequest request) throws Exception;
+
+    /** 포인트 사용 우선순위 선택지 + 고객의 현재 선택 여부 조회. */
+    List<PEAPntPriorityVO> getPntPriorityList(PEAAutoChargeReq.PntPriorityInquiry reqVO) throws Exception;
+
+    /** 포인트 사용 우선순위 설정. 값이 실제로 바뀐 경우에만 갱신 + 변경이력을 남긴다. */
+    List<PEAPntPriorityVO> setPntPriority(PEAAutoChargeReq.PntPrioritySet reqVO, HttpServletRequest request) throws Exception;
+
+    /** 고객별 등록계좌 목록 조회. */
+    List<PEAAutoChargeVO> getChrgAcntList(PEAAutoChargeReq.ChrgAcntInquiry reqVO) throws Exception;
 }

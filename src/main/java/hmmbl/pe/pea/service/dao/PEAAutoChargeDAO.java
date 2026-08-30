@@ -4,6 +4,7 @@ import hmmbl.pe.pea.vo.PEAAutoChargeVO;
 import hmmbl.pe.pea.vo.PEAAutoChrgReqDtlVO;
 import hmmbl.pe.pea.vo.PEAPntAutoChrgHisVO;
 import hmmbl.pe.pea.vo.PEAPntInfVO;
+import hmmbl.pe.pea.vo.PEAPntPriorityVO;
 import hmmbl.pe.pea.vo.PEAPntPrtyChgHisVO;
 import hmmbl.pe.pea.vo.PEARsvChrgReqDtlVO;
 import org.apache.ibatis.annotations.Mapper;
@@ -21,11 +22,17 @@ public interface PEAAutoChargeDAO {
     /** 고객별 등록 계좌 목록 조회. */
     List<PEAAutoChargeVO> selectChrgAcntList(PEAAutoChargeVO acntVO);
 
-    /** 우선순위 기준 상위 빌링키 단건 조회. */
-    PEAAutoChargeVO selectBillingKey(String mcustNo);
+    /** 자동충전 등록계좌(1순위/2순위) 빌링키 목록 조회. 1순위, 2순위 순으로 정렬되어 내려온다. */
+    List<PEAAutoChargeVO> selectBillingKey(String mcustNo);
 
     /** 고객 자동충전 신청 내역 등록. */
     void insertAutoChrgReqDtl(PEAAutoChrgReqDtlVO reqDtlVO);
+
+    /** 고객 자동충전 신청 내역 조회. 등록 이력이 없으면 null. */
+    PEAAutoChrgReqDtlVO selectAutoChrgReqDtl(String mcustNo);
+
+    /** 고객 자동충전 신청 내역 수정 (설정/설정해제 공용). */
+    void updateAutoChrgReqDtl(PEAAutoChrgReqDtlVO reqDtlVO);
 
     /** 고객포인트자동충전이력 등록. */
     void insertPntAutoChrgHis(PEAPntAutoChrgHisVO hisVO);
@@ -36,8 +43,26 @@ public interface PEAAutoChargeDAO {
     /** 포인트 우선순위 변경 이력 등록. */
     void insertPntPrtyChgHis(PEAPntPrtyChgHisVO prtyChgHisVO);
 
+    /** 고객의 현재 PNT_TYPE_GBCD 조회. AP_CUST_PNT_INF에 고객 행이 없으면 null. */
+    String selectCustPntTypeGbcd(String mcustNo);
+
+    /** 포인트유형(우선순위) 선택지 목록 + 고객의 현재 선택 여부 조회. */
+    List<PEAPntPriorityVO> selectPntPriorityList(String mcustNo);
+
+    /** 고객포인트현황의 PNT_TYPE_GBCD만 수정. AP_CUST_PNT_INF에 고객 행이 없으면 0건. */
+    int updatePntInfPntType(PEAPntInfVO pntInfVO);
+
     /** 고객 예약 충전 신청 내역 등록. */
     void insertRsvChrgReqDtl(PEARsvChrgReqDtlVO rsvChrgReqDtlVO);
+
+    /** 고객별 예약충전 신청 내역 중 최대 REQ_SEQ 조회. 등록 이력이 없으면 집계값이 NULL이 되어 MyBatis가 맵 자체를 null로 반환한다. */
+    Map<String, Object> selectMaxRsvChrgReqSeq(String mcustNo);
+
+    /** 고객 예약충전 신청 내역 목록 조회 (삭제되지 않은 건만, REQ_SEQ 오름차순). */
+    List<PEARsvChrgReqDtlVO> selectRsvChrgReqDtlList(String mcustNo);
+
+    /** 고객 예약충전 신청 내역 수정 (편집/해제 공용). 계좌/충전조건/DEL_YN을 포함해 전체 필드를 갱신한다. 실제 갱신된 row 수를 반환한다. */
+    int updateRsvChrgReqDtl(PEARsvChrgReqDtlVO rsvChrgReqDtlVO);
 
     /** 최대 충전 가능 금액 조회. TODO 하드코딩 -> 사용자 보유한도 조회 로직으로 교체 필요. */
     int selectMaxChargeAmt();
@@ -45,6 +70,6 @@ public interface PEAAutoChargeDAO {
     /** mcustNo + paymentKey로 원본 충전 이력 조회. 취소 요청 시 소유권 확인 및 원본 정보(orderId, 충전금액) 재사용에 사용. */
     PEAPntAutoChrgHisVO selectPntAutoChrgHisByPaymentKey(@Param("mcustNo") String mcustNo, @Param("paymentKey") String paymentKey);
 
-    /** 고객별 등록된 충전계좌 중 최대 ACNT_SEQ 조회. 결과 맵의 "ACNT_SEQ" 키 값이 없으면(등록된 계좌 없음) null. */
+    /** 고객별 등록된 충전계좌 중 최대 ACNT_SEQ 조회. 등록된 계좌가 없으면 집계값이 NULL이 되어 MyBatis가 맵 자체를 null로 반환한다. */
     Map<String, Object> selectMaxAcntSeq(String mcustNo);
 }

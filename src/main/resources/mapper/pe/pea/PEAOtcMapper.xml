@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+    "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<mapper namespace="hmmbl.pe.pea.service.dao.PEAOtcDAO">
+
+    <insert id="insertOtcCreHis" parameterType="hmmbl.pe.pea.vo.PEAOtcCreHisVO">
+        /* PEAOtcDAO.insertOtcCreHis */
+        INSERT INTO AP_CUST_OTC_CRE_HIS (
+            MCUST_NO
+          , OTC_CRE_SEQ
+          , OTC_BCD_CD
+          , ISSU_DTM
+          , VLID_END_DTM
+          , USE_YN
+          , CRD_NO
+          , RGST_ID
+          , RGST_IP
+          , REG_DTM
+          , CHGP_ID
+          , CHGP_IP
+          , CHG_DTM
+        ) VALUES (
+            #{mcustNo}
+          , AP_CUST_OTC_CRE_HIS_SEQ.NEXTVAL
+          , #{otcBcdCd}
+          , #{issuDtm}
+          , #{vlidEndDtm}
+          , #{useYn}
+          , '-'
+          , #{rgstId}
+          , #{rgstIp}
+          , TO_CHAR(SYSDATE, 'YYYYMMDDHH24MISS')
+          , #{chgpId}
+          , #{chgpIp}
+          , TO_CHAR(SYSDATE, 'YYYYMMDDHH24MISS')
+        )
+    </insert>
+
+    <select id="selectOtcCreHisByCode" parameterType="String" resultType="hmmbl.pe.pea.vo.PEAOtcCreHisVO">
+        /* PEAOtcDAO.selectOtcCreHisByCode */
+        SELECT
+            MCUST_NO      AS mcustNo
+          , OTC_CRE_SEQ   AS otcCreSeq
+          , OTC_BCD_CD    AS otcBcdCd
+          , ISSU_DTM      AS issuDtm
+          , VLID_END_DTM  AS vlidEndDtm
+          , USE_YN        AS useYn
+          , USE_DTM       AS useDtm
+          , APRVL_LEDG_NO AS aprvlLedgNo
+          , APLEDG_PTCNO  AS apledgPtcno
+          , PTCO_ID       AS ptcoId
+          , PTCO_CH_ID    AS ptcoChId
+          , CRD_NO        AS crdNo
+        FROM
+            AP_CUST_OTC_CRE_HIS
+        WHERE
+            OTC_BCD_CD = #{otcBcdCd}
+        ORDER BY
+            ISSU_DTM DESC
+        FETCH FIRST 1 ROWS ONLY
+    </select>
+
+    <update id="updateOtcUsed" parameterType="hmmbl.pe.pea.vo.PEAOtcCreHisVO">
+        /* PEAOtcDAO.updateOtcUsed */
+        UPDATE AP_CUST_OTC_CRE_HIS
+        SET
+            USE_YN        = 'Y'
+          , USE_DTM       = #{useDtm}
+          , APRVL_LEDG_NO = #{aprvlLedgNo, jdbcType=VARCHAR}
+          , APLEDG_PTCNO  = #{apledgPtcno, jdbcType=VARCHAR}
+          , PTCO_ID       = #{ptcoId, jdbcType=VARCHAR}
+          , PTCO_CH_ID    = #{ptcoChId, jdbcType=VARCHAR}
+          , CRD_NO        = #{crdNo, jdbcType=VARCHAR}
+          , CHGP_ID       = #{chgpId}
+          , CHGP_IP       = #{chgpIp}
+          , CHG_DTM       = TO_CHAR(SYSDATE, 'YYYYMMDDHH24MISS')
+        WHERE
+            MCUST_NO = #{mcustNo}
+            AND OTC_CRE_SEQ = #{otcCreSeq}
+            AND USE_YN = 'N'
+    </update>
+
+</mapper>

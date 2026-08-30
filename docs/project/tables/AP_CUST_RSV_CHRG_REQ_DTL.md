@@ -12,17 +12,17 @@
 | 순번 | Key | 컬럼명 | 설명 | Type | Nullable | 비고 |
 |------|-----|--------|------|------|----------|------|
 | 1 | PK | MCUST_NO | 통합고객번호 | VARCHAR2(10) | N | |
-| 2 | PK | SEQ_NO | 순번 | NUMBER | N | |
-| 3 | | PNT_ACNT_GCD | 선불계좌구분코드 | NUMBER | Y | 사진 판독 기준 |
-| 4 | | PNT_ACNT_SNO | 선불계좌순번 | NUMBER | Y | 사진 판독 기준 |
+| 2 | PK | REQ_SEQ | 신청순번 | NUMBER | N | |
+| 3 | | PTY1_ACNT_SEQ | 1순위계좌순번 | NUMBER | Y | |
+| 4 | | PTY2_ACNT_SEQ | 2순위계좌순번 | NUMBER | Y | |
 | 5 | | RSV_CHRG_MTHD_GBCD | 예약충전방법구분코드 | VARCHAR2(2) | N | |
-| 6 | | RSV_CHRG_PRD_GCD | 예약충전기간구분코드 | VARCHAR2(2) | Y | |
-| 7 | | RSV_ORG_DUJ_GBCD | 예약충전기준구분코드 | VARCHAR2(2) | Y | |
-| 8 | | RSV_CHRG_DUJ | 예약충전일 | VARCHAR2(2) | Y | |
-| 9 | | RSV_BSC_AMT_GBCD | 예약기준금액구분코드 | VARCHAR2(2) | Y | |
-| 10 | | RSV_BSC_AMT | 예약기준금액 | NUMBER | N | |
+| 6 | | RSV_CHRG_PRID_GBCD | 예약충전주기구분코드 | VARCHAR2(2) | Y | |
+| 7 | | RSV_CHRG_DLU_GBCD | 예약충전일구분코드 | VARCHAR2(2) | Y | |
+| 8 | | RSV_CHRG_DLU | 예약충전일 | VARCHAR2(2) | Y | |
+| 9 | | RSV_BSIC_AMT_GBCD | 예약기준금액구분코드 | VARCHAR2(2) | Y | |
+| 10 | | RSV_BSIC_AMT | 예약기준금액 | NUMBER | N | |
 | 11 | | ACNT_CHRG_AMT | 계좌충전금액 | NUMBER | N | |
-| 12 | | DSL_YN | 삭제여부 | VARCHAR2(1) | Y | Y/N |
+| 12 | | DEL_YN | 삭제여부 | VARCHAR2(1) | Y | Y/N |
 | 13 | | DEL_DTM | 삭제일시 | VARCHAR2(14) | Y | yyyyMMddHHmmss |
 | 14 | | RGST_ID | 등록자ID | VARCHAR2(100) | N | |
 | 15 | | RGST_IP | 등록자IP | VARCHAR2(50) | N | |
@@ -31,8 +31,6 @@
 | 18 | | CHGP_IP | 변경자IP | VARCHAR2(50) | N | |
 | 19 | | CHG_DTM | 변경일시 | VARCHAR2(14) | N | yyyyMMddHHmmss |
 
-> 첨부 이미지 해상도상 3~9번 일부 컬럼명/설명은 사진 판독 기준으로 정리했다.
-
 ---
 
 ## CREATE TABLE
@@ -40,17 +38,17 @@
 ```sql
 CREATE TABLE AP_CUST_RSV_CHRG_REQ_DTL (
     MCUST_NO            VARCHAR2(10)  NOT NULL,  -- 통합고객번호
-    SEQ_NO              NUMBER        NOT NULL,  -- 순번
-    PNT_ACNT_GCD        NUMBER        NULL,      -- 선불계좌구분코드
-    PNT_ACNT_SNO        NUMBER        NULL,      -- 선불계좌순번
+    REQ_SEQ             NUMBER        NOT NULL,  -- 신청순번
+    PTY1_ACNT_SEQ       NUMBER        NULL,      -- 1순위계좌순번
+    PTY2_ACNT_SEQ       NUMBER        NULL,      -- 2순위계좌순번
     RSV_CHRG_MTHD_GBCD  VARCHAR2(2)   NOT NULL,  -- 예약충전방법구분코드
-    RSV_CHRG_PRD_GCD    VARCHAR2(2)   NULL,      -- 예약충전기간구분코드
-    RSV_ORG_DUJ_GBCD    VARCHAR2(2)   NULL,      -- 예약충전기준구분코드
-    RSV_CHRG_DUJ        VARCHAR2(2)   NULL,      -- 예약충전일
-    RSV_BSC_AMT_GBCD    VARCHAR2(2)   NULL,      -- 예약기준금액구분코드
-    RSV_BSC_AMT         NUMBER        NOT NULL,  -- 예약기준금액
+    RSV_CHRG_PRID_GBCD   VARCHAR2(2)   NULL,      -- 예약충전주기구분코드
+    RSV_CHRG_DLU_GBCD   VARCHAR2(2)   NULL,      -- 예약충전일구분코드
+    RSV_CHRG_DLU        VARCHAR2(2)   NULL,      -- 예약충전일
+    RSV_BSIC_AMT_GBCD   VARCHAR2(2)   NULL,      -- 예약기준금액구분코드
+    RSV_BSIC_AMT        NUMBER        NOT NULL,  -- 예약기준금액
     ACNT_CHRG_AMT       NUMBER        NOT NULL,  -- 계좌충전금액
-    DSL_YN              VARCHAR2(1)   NULL,      -- 삭제여부 (Y/N)
+    DEL_YN              VARCHAR2(1)   NULL,      -- 삭제여부 (Y/N)
     DEL_DTM             VARCHAR2(14)  NULL,      -- 삭제일시 (yyyyMMddHHmmss)
     RGST_ID             VARCHAR2(100) NOT NULL,  -- 등록자ID
     RGST_IP             VARCHAR2(50)  NOT NULL,  -- 등록자IP
@@ -58,22 +56,22 @@ CREATE TABLE AP_CUST_RSV_CHRG_REQ_DTL (
     CHGP_ID             VARCHAR2(100) NOT NULL,  -- 변경자ID
     CHGP_IP             VARCHAR2(50)  NOT NULL,  -- 변경자IP
     CHG_DTM             VARCHAR2(14)  NOT NULL,  -- 변경일시 (yyyyMMddHHmmss)
-    CONSTRAINT PK_AP_CUST_RSV_CHRG_REQ_DTL PRIMARY KEY (MCUST_NO, SEQ_NO)
+    CONSTRAINT PK_AP_CUST_RSV_CHRG_REQ_DTL PRIMARY KEY (MCUST_NO, REQ_SEQ)
 );
 
 COMMENT ON TABLE  AP_CUST_RSV_CHRG_REQ_DTL                    IS '고객 예약 충전 신청 내역';
 COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.MCUST_NO            IS '통합고객번호';
-COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.SEQ_NO              IS '순번';
-COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.PNT_ACNT_GCD        IS '선불계좌구분코드';
-COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.PNT_ACNT_SNO        IS '선불계좌순번';
+COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.REQ_SEQ             IS '신청순번';
+COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.PTY1_ACNT_SEQ       IS '1순위계좌순번';
+COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.PTY2_ACNT_SEQ       IS '2순위계좌순번';
 COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.RSV_CHRG_MTHD_GBCD  IS '예약충전방법구분코드';
-COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.RSV_CHRG_PRD_GCD    IS '예약충전기간구분코드';
-COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.RSV_ORG_DUJ_GBCD    IS '예약충전기준구분코드';
-COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.RSV_CHRG_DUJ        IS '예약충전일';
-COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.RSV_BSC_AMT_GBCD    IS '예약기준금액구분코드';
-COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.RSV_BSC_AMT         IS '예약기준금액';
+COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.RSV_CHRG_PRID_GBCD   IS '예약충전주기구분코드';
+COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.RSV_CHRG_DLU_GBCD   IS '예약충전일구분코드';
+COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.RSV_CHRG_DLU        IS '예약충전일';
+COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.RSV_BSIC_AMT_GBCD   IS '예약기준금액구분코드';
+COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.RSV_BSIC_AMT        IS '예약기준금액';
 COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.ACNT_CHRG_AMT       IS '계좌충전금액';
-COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.DSL_YN              IS '삭제여부';
+COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.DEL_YN              IS '삭제여부';
 COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.DEL_DTM             IS '삭제일시';
 COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.RGST_ID             IS '등록자ID';
 COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.RGST_IP             IS '등록자IP';
@@ -82,7 +80,7 @@ COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.CHGP_ID             IS '변경자ID';
 COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.CHGP_IP             IS '변경자IP';
 COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.CHG_DTM             IS '변경일시';
 
--- SEQ_NO 채번용 시퀀스
+-- REQ_SEQ 채번용 시퀀스
 CREATE SEQUENCE AP_CUST_RSV_CHRG_REQ_DTL_SEQ
     START WITH 1
     INCREMENT BY 1
@@ -98,5 +96,5 @@ CREATE SEQUENCE AP_CUST_RSV_CHRG_REQ_DTL_SEQ
 SELECT * FROM AP_CUST_RSV_CHRG_REQ_DTL;
 
 -- 특정 회원의 예약 충전 신청 내역 (삭제되지 않은 건만)
-SELECT * FROM AP_CUST_RSV_CHRG_REQ_DTL WHERE MCUST_NO = 'TEST0001' AND (DSL_YN IS NULL OR DSL_YN != 'Y');
+SELECT * FROM AP_CUST_RSV_CHRG_REQ_DTL WHERE MCUST_NO = 'TEST0001' AND (DEL_YN IS NULL OR DEL_YN != 'Y');
 ```

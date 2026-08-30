@@ -63,4 +63,127 @@ public class PEAAutoChargeReq {
         @Schema(example = "TRANSFER")
         private String payMethod;    // 결제수단 (PayMethod 코드값)
     }
+
+    @Getter
+    @Setter
+    public static class AutoChrgInquiry extends BaseVo {
+        private static final long serialVersionUID = 1L;
+
+        @Schema(example = "TEST0001")
+        private String mcustNo; // 통합고객번호
+    }
+
+    @Getter
+    @Setter
+    public static class AutoChrgSet extends BaseVo {
+        private static final long serialVersionUID = 1L;
+
+        @Schema(example = "TEST0001")
+        private String mcustNo;      // 통합고객번호
+
+        @Schema(example = "1")
+        private Integer pty1AcntSeq; // 1순위계좌순번
+
+        @Schema(example = "2")
+        private Integer pty2AcntSeq; // 2순위계좌순번
+    }
+
+    @Getter
+    @Setter
+    public static class AutoChrgUnset extends BaseVo {
+        private static final long serialVersionUID = 1L;
+
+        @Schema(example = "TEST0001")
+        private String mcustNo; // 통합고객번호
+    }
+
+    @Getter
+    @Setter
+    public static class RsvChrgInquiry extends BaseVo {
+        private static final long serialVersionUID = 1L;
+
+        @Schema(example = "TEST0001")
+        private String mcustNo; // 통합고객번호
+    }
+
+    @Getter
+    @Setter
+    public static class RsvChrgSet extends BaseVo {
+        private static final long serialVersionUID = 1L;
+
+        @Schema(example = "TEST0001")
+        private String mcustNo;          // 통합고객번호
+
+        @Schema(example = "", description = "미입력 시 신규 등록(채번), 값이 있으면 해당 건 수정")
+        private Integer reqSeq;          // 신청순번
+
+        @Schema(example = "1")
+        private Integer pty1AcntSeq;     // 1순위계좌순번
+
+        @Schema(example = "2")
+        private Integer pty2AcntSeq;     // 2순위계좌순번
+
+        @Schema(example = "01", description = "예약충전방법구분코드 (금액부족/지정일)")
+        private String rsvChrgMthdGbcd;
+
+        @Schema(example = "01", description = "예약충전주기구분코드 (매월/매주)")
+        private String rsvChrgPridGbcd;
+
+        @Schema(example = "", description = "예약충전일구분코드 (월~금, 매주 선택 시)")
+        private String rsvChrgDluGbcd;
+
+        @Schema(example = "15", description = "예약충전일 (1~30, 매월 선택 시)")
+        private String rsvChrgDlu;
+
+        @Schema(example = "01", description = "예약기준금액구분코드 (만원~30만원/직접입력)")
+        private String rsvBsicAmtGbcd;
+
+        @Schema(example = "30000")
+        private Integer rsvBsicAmt;      // 예약기준금액
+
+        @Schema(example = "30000")
+        private Integer acntChrgAmt;     // 계좌충전금액
+    }
+
+    @Getter
+    @Setter
+    public static class RsvChrgUnset extends BaseVo {
+        private static final long serialVersionUID = 1L;
+
+        @Schema(example = "TEST0001")
+        private String mcustNo; // 통합고객번호
+
+        @Schema(example = "1")
+        private Integer reqSeq; // 해제할 예약충전 신청순번
+    }
+
+    @Getter
+    @Setter
+    public static class PntPriorityInquiry extends BaseVo {
+        private static final long serialVersionUID = 1L;
+
+        @Schema(example = "TEST0001")
+        private String mcustNo; // 통합고객번호
+    }
+
+    @Getter
+    @Setter
+    public static class PntPrioritySet extends BaseVo {
+        private static final long serialVersionUID = 1L;
+
+        @Schema(example = "TEST0001")
+        private String mcustNo; // 통합고객번호
+
+        @Schema(example = "02", description = "포인트유형구분코드 (01=일반, 02=충전)")
+        private String pntTypeGbcd;
+    }
+
+    @Getter
+    @Setter
+    public static class ChrgAcntInquiry extends BaseVo {
+        private static final long serialVersionUID = 1L;
+
+        @Schema(example = "TEST0001")
+        private String mcustNo; // 통합고객번호
+    }
 }

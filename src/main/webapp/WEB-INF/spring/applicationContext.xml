@@ -12,6 +12,11 @@
            http://www.springframework.org/schema/tx/spring-tx.xsd">
 
     <!-- ============================================ -->
+    <!-- 0. 외부 연동 프로퍼티 (Host 등 환경별 설정)   -->
+    <!-- ============================================ -->
+    <context:property-placeholder location="classpath:toss.properties,classpath:openapi.properties"/>
+
+    <!-- ============================================ -->
     <!-- 1. Service, DAO 자동 스캔 (Controller 제외)  -->
     <!-- ============================================ -->
     <context:component-scan base-package="hmfrnt,hmmbl">
