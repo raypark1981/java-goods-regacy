@@ -1,0 +1,171 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+    "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<mapper namespace="hmmbl.pe.pea.service.dao.PEAPrepPointDAO">
+
+    <!--
+        충전 내역(충전 취소/환불) 조회 - 회사 실소스 PEAPrepPointDAO 화면목록 쿼리.
+
+        ★ 이 파일은 "그대로 돌리는 쿼리"가 아님.
+          SELECT 컬럼 목록 / 일부 조인조건은 캡처로 다 못 읽어서 스켈레톤/추정(TODO 표시).
+          실제 쿼리에 옮겨야 할 조각: 아래 (1)(2)(3)(4).
+
+        ┌ (1) 충전유형 필터 : chrgTypeFilter  -> PTLD 서브쿼리 안, A.PREP_CHRG_STLM_GBCD 기준
+        │      IMMEDIATE(즉시충전) : IN ('01','02','03','10','11','96')
+        │      AUTO(자동충전)      : = '83'
+        │      RESERVATION(예약충전): = '82'
+        │      전체/미전달         : 아무 절도 안 붙음 (= 원래 쿼리와 동일)
+        │
+        ├ (2) 조회기간 필터 : srchPeriod  -> 바깥 WHERE, ATLPD.STL_BSIC_DT(정산기준일자) 기준
+        │      1W/1M/3M/6M/1Y  : SYSDATE 기준 상대기간
+        │      CUSTOM(기간지정)  : #{startDt} ~ #{endDt}  (YYYYMMDD 문자열)
+        │      그 외/미전달      : 1주일(기존 하드코딩 값과 동일)
+        │
+        ├ (3) 충전취소 가능 플래그 CNCL_AVAL_YN  -> SELECT 절. 기획서 규칙 1,2 (충전취소 버튼 노출 판단용)
+        │      7일 이내(실제 충전일 TRAN_DT 기준) + 미사용(PE_USE_DTL) + 제휴충전 아님(화이트리스트)
+        │
+        └ (5) TO-BE 거래유형 축소 : 바깥 WHERE, CCM.CD IN ('10','20')
+               EXPS_TRAN_TYPE_GBCD 10=적립(충전), 20=적립취소(충전취소). 나머지(사용/양수양도/소멸 등) 제외.
+
+        ※ 환불(60%/80% 사용률, 월3회) 은 이 화면(전체 내역조회) 담당 아님 - "충전취소/환불" 화면의
+          "환불 신청" 탭은 별도 쿼리라서, 그쪽 캡처 확보되면 별도 파일로 만들 것.
+          "충전 취소" 탭 자체는 selectChrgCnclAvalList 가 담당(82,83 추가만 하면 됨, 이 파일과 무관).
+
+        ※ 확인된 코드값:
+          - TRAN_TYPE_GBCD: 10 적립 / 20 적립취소 / 30 사용 / 40 사용취소 / 50 양수양도 / 60 소멸 / 70 플러스포인트사용 / 80 적립취소사용
+          - EXPS_TRAN_TYPE_GBCD: 10 적립 / 20 적립취소 / 30 사용 / 40 사용취소 / 50 선물 / 60 소멸 / 70 사용
+          - OCRN_PNT = 발생포인트 (적립건에선 충전금액), USE_PNT = 사용포인트
+
+        ※ 규칙2(제휴충전 취소 불가)는 블랙리스트(제휴 코드 찾기) 대신 화이트리스트로 처리 =
+          realPayStlmGbcdIn 목록에 있는 정식 결제분만 취소 가능, 나머지(제휴 등)는 자동 불가.
+
+        ※ 아직 추정값+TODO 로 둔 것:
+          - "충전일"이 PTLD.TRAN_DT 가 맞는지 (ATLPD.APRVL_DT 가능성)
+          - realPayStlmGbcdIn 의 02, 03 이 정확히 뭔지 (체크카드/간편결제 추정)
+
+        - 호출부(DAO 인터페이스/Service/Controller)는 이번 요청 범위에서 제외 (Mapper만).
+    -->
+    <!-- 소스(PayMethod)에 정의된 '정식 결제' 결제구분코드 화이트리스트.
+         01 카드 / 02,03 (체크카드·간편결제 추정) / 10 카카오페이 / 11 네이버페이 / 96 계좌이체 / 82 예약충전 / 83 자동충전.
+         이 목록에 없으면(제휴포인트·제휴상품권·기타 수십 종) 취소·환불 불가. -->
+    <sql id="realPayStlmGbcdIn">
+        ('01','02','03','10','11','96','82','83')
+    </sql>
+
+    <select id="selectChrgPntHisList" parameterType="map" resultType="hmfrnt.common.HdgmMap">
+        /* PEAPrepPointDAO.selectChrgPntHisList */
+        SELECT /* CommonSql.pageingTop */
+            *
+        FROM
+        (
+            SELECT ROWNUM AS RNUM
+                 , TOT_CNT + 1 - ROWNUM AS LIST_NO
+                 , PAGETABLE.*
+            FROM
+            (
+                SELECT
+                    PTLD.MCUST_NO
+                  , COUNT(*) OVER() AS TOT_CNT
+                  <!-- TODO 스켈레톤: 실제 SELECT 컬럼 목록(APRVL_DT/APRVL_HMS CASE, TRAN_TYPE_RSN_CD_NM,
+                       OCRN_PNT, F_CM_CLGRLGRP_DECODE 코드명, COPN_NO 마스킹 CASE 등)은 실소스에서 그대로 -->
+
+                  <!-- ▼▼▼ 추가(3): 충전취소 가능 플래그 (기획서 규칙 1,2) ▼▼▼ -->
+                  , CASE
+                        WHEN PTLD.TRAN_DT >= TO_CHAR(SYSDATE - 6, 'YYYYMMDD')       /* 규칙1: 충전일 포함 7일 이내 (STL_BSIC_DT 아님, 실제 충전일) */
+                         AND NOT EXISTS (                                            /* 규칙1: 미사용 */
+                                 SELECT 1
+                                   FROM PE_USE_DTL U
+                                  WHERE U.ALCO_CHRG_APRVL_NO = PTLD.ALCO_CHRG_APRVL_NO
+                                    AND NVL(U.CNCL_YN, 'N') = 'N'
+                             )
+                         AND PTLD.PREP_CHRG_STLM_GBCD IN <include refid="realPayStlmGbcdIn"/>   /* 규칙2: 정식 결제분만 취소 가능(제휴포인트/제휴상품권 등은 화이트리스트에서 빠져 자동 불가) */
+                        THEN 'Y' ELSE 'N'
+                    END AS CNCL_AVAL_YN
+                  <!-- ▲▲▲ 추가(3) 끝 ▲▲▲ -->
+
+                  <!-- 환불(RFND_AVAL_YN, 60%/80% 사용률 + 월3회)은 여기서 뺌.
+                       환불은 "충전취소"와 별개 화면/탭("환불 신청")이라, 그쪽 쿼리를 따로 확인해서 넣어야 함. -->
+                FROM
+                    (
+                        /* ===== (1) PTLD 서브쿼리 - 이 안의 choose 블록만 실물에 복붙 ===== */
+                        SELECT A.*
+                        FROM PE_TRAN_LEDG_DTL A
+                           , PE_CRD_MST B
+                        WHERE B.MCUST_NO = #{mcustNo}
+                          AND A.MCUST_NO = B.MCUST_NO
+                          AND A.PREP_CRD_NO = B.PREP_CRD_NO
+                        <!-- ▼▼▼ 추가(1): 충전유형 필터 (전체/미전달이면 아무 절도 안 붙음 = 원래 쿼리와 동일) ▼▼▼ -->
+                        <choose>
+                            <when test="chrgTypeFilter == 'IMMEDIATE'">
+                                AND A.PREP_CHRG_STLM_GBCD IN ('01','02','03','10','11','96')
+                            </when>
+                            <when test="chrgTypeFilter == 'AUTO'">
+                                AND A.PREP_CHRG_STLM_GBCD = '83'
+                            </when>
+                            <when test="chrgTypeFilter == 'RESERVATION'">
+                                AND A.PREP_CHRG_STLM_GBCD = '82'
+                            </when>
+                        </choose>
+                        <!-- ▲▲▲ 추가(1) 끝 ▲▲▲ -->
+                    ) PTLD
+                  , AP_TRAN_LEDG_DTL      ATLD
+                  , AP_TRAN_LEDG_PTC_DTL  ATLPD
+                  , CM_TRAN_RSN_MST       CTRM
+                  , CM_SAGCY_MST          CSM
+                  , CM_CD_MST             CCM
+                  , AP_COPN_USE_DTL       ACUD
+                  , CM_PTCO_CH_MST        CPCM
+                WHERE
+                    ATLD.MCUST_NO = PTLD.MCUST_NO
+                AND ATLPD.APRVL_LEDG_NO = ATLD.APRVL_LEDG_NO
+                AND PTLD.APRVL_LEDG_NO  = ATLPD.APRVL_LEDG_NO
+                AND PTLD.APLEDG_PTCNO   = DECODE(PTLD.TRAN_TYPE_GBCD, '80', PTLD.APLEDG_PTCNO, PTLD.APLEDG_PTCNO)   <!-- TODO 캡처 잘림: DECODE 두번째 인자 이후 확인 필요 -->
+                AND ATLPD.TRAN_TYPE_CD  = CTRM.TRAN_TYPE_CD
+                AND ATLPD.TRAN_TYPE_RSN_CD = CTRM.TRAN_TYPE_RSN_CD   <!-- TODO 캡처 잘림 -->
+                AND ATLPD.PTCO_ID  = CSM.PTCO_ID
+                AND ATLPD.FRCS_ID  = CSM.FRCS_ID
+                AND ATLPD.SAGCY_ID = CSM.SAGCY_ID
+                AND CCM.CSF_CD = 'EXPS_TRAN_TYPE_GBCD'
+                AND DECODE(PTLD.TRAN_TYPE_GBCD, '80', '30', PTLD.TRAN_TYPE_GBCD) = CCM.CD   <!-- TODO 캡처 잘림: 우변 CCM.CD 추정 -->
+                <!-- ▼▼▼ 추가(5): TO-BE - 충전(적립)/충전취소(적립취소)만. EXPS_TRAN_TYPE_GBCD 10=적립, 20=적립취소 ▼▼▼ -->
+                AND CCM.CD IN ('10', '20')
+                <!-- ▲▲▲ 추가(5) 끝 ▲▲▲ -->
+                AND ATLPD.APRVL_LEDG_NO = ACUD.APRVL_LEDG_NO(+)
+                AND ATLPD.PTCO_ID    = CPCM.PTCO_ID
+                AND ATLPD.PTCO_CH_ID = CPCM.PTCO_CH_ID
+                <!-- ▼▼▼ 추가(2): 조회기간 필터 - 아래 한 블록이 기존 "ATLPD.STL_BSIC_DT BETWEEN ... (1주일 하드코딩)" 한 줄을 대체 ▼▼▼ -->
+                <choose>
+                    <when test="srchPeriod == '1W'">
+                        AND ATLPD.STL_BSIC_DT BETWEEN TO_CHAR(SYSDATE-6, 'YYYYMMDD') AND TO_CHAR(SYSDATE+1, 'YYYYMMDD')
+                    </when>
+                    <when test="srchPeriod == '1M'">
+                        AND ATLPD.STL_BSIC_DT BETWEEN TO_CHAR(ADD_MONTHS(SYSDATE, -1), 'YYYYMMDD') AND TO_CHAR(SYSDATE+1, 'YYYYMMDD')
+                    </when>
+                    <when test="srchPeriod == '3M'">
+                        AND ATLPD.STL_BSIC_DT BETWEEN TO_CHAR(ADD_MONTHS(SYSDATE, -3), 'YYYYMMDD') AND TO_CHAR(SYSDATE+1, 'YYYYMMDD')
+                    </when>
+                    <when test="srchPeriod == '6M'">
+                        AND ATLPD.STL_BSIC_DT BETWEEN TO_CHAR(ADD_MONTHS(SYSDATE, -6), 'YYYYMMDD') AND TO_CHAR(SYSDATE+1, 'YYYYMMDD')
+                    </when>
+                    <when test="srchPeriod == '1Y'">
+                        AND ATLPD.STL_BSIC_DT BETWEEN TO_CHAR(ADD_MONTHS(SYSDATE, -12), 'YYYYMMDD') AND TO_CHAR(SYSDATE+1, 'YYYYMMDD')
+                    </when>
+                    <when test="srchPeriod == 'CUSTOM'">
+                        AND ATLPD.STL_BSIC_DT BETWEEN #{startDt} AND #{endDt}
+                    </when>
+                    <otherwise>
+                        <!-- 기본값: 1주일 (기존 하드코딩과 동일) -->
+                        AND ATLPD.STL_BSIC_DT BETWEEN TO_CHAR(SYSDATE-6, 'YYYYMMDD') AND TO_CHAR(SYSDATE+1, 'YYYYMMDD')
+                    </otherwise>
+                </choose>
+                <!-- ▲▲▲ 추가(2) 끝 ▲▲▲ -->
+                ORDER BY ATLPD.APRVL_DT DESC, ATLPD.APRVL_HMS DESC
+                       , PTLD.TRAN_DT DESC, PTLD.TRAN_HMS DESC, PTLD.TRAN_TYPE_GBCD DESC
+            ) PAGETABLE
+            <![CDATA[ WHERE ROWNUM <= #{firstIndex} + #{recordCountPerPage} ]]>
+        )
+        <![CDATA[ WHERE RNUM >= #{firstIndex} + 1 ]]>
+    </select>
+
+</mapper>

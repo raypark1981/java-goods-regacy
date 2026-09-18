@@ -19,8 +19,15 @@ public interface PEAAutoChargeDAO {
     /** 충전 계좌(빌링키) 등록. */
     void insertChrgAcnt(Map<String, Object> acntMap);
 
-    /** 고객별 등록 계좌 목록 조회. */
+    /**
+     * 고객별 등록 계좌 목록 조회.
+     * 각 계좌마다 자동충전/예약충전 사용여부(autoChrgUseYn / rsvChrgUseYn)와
+     * 삭제가능여부(deletableYn)를 계산해서 함께 내려준다.
+     */
     List<PEAAutoChargeVO> selectChrgAcntList(PEAAutoChargeVO acntVO);
+
+    /** 충전계좌 삭제 (하드 삭제). 자동/예약충전에 사용 중이면 서비스단에서 막은 뒤 호출한다. 삭제된 row 수 반환. */
+    int deleteChrgAcnt(PEAAutoChargeVO acntVO);
 
     /** 자동충전 등록계좌(1순위/2순위) 빌링키 목록 조회. 1순위, 2순위 순으로 정렬되어 내려온다. */
     List<PEAAutoChargeVO> selectBillingKey(String mcustNo);
@@ -51,6 +58,12 @@ public interface PEAAutoChargeDAO {
 
     /** 고객포인트현황의 PNT_TYPE_GBCD만 수정. AP_CUST_PNT_INF에 고객 행이 없으면 0건. */
     int updatePntInfPntType(PEAPntInfVO pntInfVO);
+
+    /**
+     * 동일 스케줄(충전방법+주기+일구분+충전일) 중복 등록 건수 조회 (삭제된 건 제외).
+     * rsvChrgReqDtlVO.reqSeq가 있으면(수정 모드) 그 건 자신은 제외하고 카운트한다.
+     */
+    int selectRsvChrgDupCnt(PEARsvChrgReqDtlVO rsvChrgReqDtlVO);
 
     /** 고객 예약 충전 신청 내역 등록. */
     void insertRsvChrgReqDtl(PEARsvChrgReqDtlVO rsvChrgReqDtlVO);

@@ -15,6 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.Map;
 
 @Service
 @RequiredArgsConstructor
@@ -39,13 +40,20 @@ public class PEAOtcServiceImpl implements PEAOtcService {
     public PEAOtcResVO.Issue issueOtc(PEAOtcReq.Issue reqVO, HttpServletRequest request) throws Exception {
         logger.debug("issueOtc start");
 
+        validateCustExists(reqVO.getMcustNo());
+
         LocalDateTime now = LocalDateTime.now();
         String issuDtm = now.format(DTM_FORMATTER);
         String vlidEndDtm = now.plusMinutes(OTC_VALID_MINUTES).format(DTM_FORMATTER);
         String otcBcdCd = generateOtcCode();
 
+        Map<String, Object> maxOtcCreSeqMap = peaOtcDAO.selectMaxOtcCreSeq(reqVO.getMcustNo());
+        Number maxOtcCreSeq = maxOtcCreSeqMap == null ? null : (Number) maxOtcCreSeqMap.get("OTC_CRE_SEQ");
+        int otcCreSeq = maxOtcCreSeq == null ? 1 : maxOtcCreSeq.intValue() + 1;
+
         PEAOtcCreHisVO otcVO = new PEAOtcCreHisVO();
         otcVO.setMcustNo(reqVO.getMcustNo());
+        otcVO.setOtcCreSeq(otcCreSeq);
         otcVO.setOtcBcdCd(otcBcdCd);
         otcVO.setIssuDtm(issuDtm);
         otcVO.setVlidEndDtm(vlidEndDtm);
@@ -82,6 +90,7 @@ public class PEAOtcServiceImpl implements PEAOtcService {
             logger.warn("존재하지 않는 OTC 검증 시도 - otcBcdCd: {}", reqVO.getOtcBcdCd());
             throw new IllegalStateException("존재하지 않는 OTC입니다.");
         }
+        validateCustExists(otcVO.getMcustNo());
         if ("Y".equals(otcVO.getUseYn())) {
             logger.warn("이미 사용된 OTC 검증 시도 - mcustNo: {}, otcCreSeq: {}", otcVO.getMcustNo(), otcVO.getOtcCreSeq());
             throw new IllegalStateException("이미 사용된 OTC입니다.");
@@ -126,6 +135,18 @@ public class PEAOtcServiceImpl implements PEAOtcService {
 
         logger.debug("verifyOtc end");
         return resVO;
+    }
+
+    /** MCUST_NO가 CU_CUST_INF에 존재하는 고객인지 확인한다. 없으면 예외를 던진다. */
+    private void validateCustExists(String mcustNo) {
+        if (mcustNo == null || mcustNo.isEmpty()) {
+            throw new IllegalStateException("통합회원번호가 없습니다.");
+        }
+        Integer exists = peaOtcDAO.selectCustExists(mcustNo);
+        if (exists == null) {
+            logger.warn("존재하지 않는 고객 - mcustNo: {}", mcustNo);
+            throw new IllegalStateException("존재하지 않는 고객입니다.");
+        }
     }
 
     /**

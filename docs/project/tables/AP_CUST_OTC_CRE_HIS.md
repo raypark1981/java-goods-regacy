@@ -58,7 +58,7 @@
 
 ## CREATE TABLE (로컬 스켈레톤 DB용)
 
-`OTC_CRE_SEQ` 채번용 시퀀스가 필요하다 (다른 `_SEQ` 채번 테이블과 동일 패턴).
+`OTC_CRE_SEQ`는 DB 시퀀스가 아니라 **고객별(MCUST_NO) +1 채번** 방식이다 (`ACNT_SEQ`, `REQ_SEQ`와 동일 패턴 — `selectMaxOtcCreSeq`로 현재 최대값 조회 후 Java에서 +1).
 
 ```sql
 CREATE TABLE AP_CUST_OTC_CRE_HIS (
@@ -82,14 +82,9 @@ CREATE TABLE AP_CUST_OTC_CRE_HIS (
     CHG_DTM       VARCHAR2(14)  NOT NULL,  -- 변경일시
     CONSTRAINT PK_AP_CUST_OTC_CRE_HIS PRIMARY KEY (MCUST_NO, OTC_CRE_SEQ)
 );
-
-CREATE SEQUENCE AP_CUST_OTC_CRE_HIS_SEQ
-    START WITH 1
-    INCREMENT BY 1
-    NOCACHE;
 ```
 
 ## 서비스 로직 요약
 
-- **발급(`PEAOtcServiceImpl.issueOtc`)**: `OTC_BCD_CD`는 `"750003"`으로 시작하는 20자리 숫자(뒤 14자리는 `SecureRandom`으로 채움), 유효시간은 임시로 발급시점 +5분(`OTC_VALID_MINUTES`, 확정 아님)
+- **발급(`PEAOtcServiceImpl.issueOtc`)**: `OTC_CRE_SEQ`는 `selectMaxOtcCreSeq(mcustNo)`로 해당 고객의 최댓값을 조회한 뒤 +1(없으면 1). `OTC_BCD_CD`는 `"750003"`으로 시작하는 20자리 숫자(뒤 14자리는 `SecureRandom`으로 채움), 유효시간은 임시로 발급시점 +5분(`OTC_VALID_MINUTES`, 확정 아님)
 - **검증(`PEAOtcServiceImpl.verifyOtc`)**: `OTC_BCD_CD`로 조회 → 존재/만료/사용여부 순으로 확인 → 정상이면 `USE_YN='Y'` + POS 전달값(`APRVL_LEDG_NO` 등) 저장. `updateOtcUsed` 쿼리에 `AND USE_YN='N'` 조건을 걸어, 동시에 같은 OTC로 두 번 검증 요청이 들어와도 하나만 성공하도록 방어했다.

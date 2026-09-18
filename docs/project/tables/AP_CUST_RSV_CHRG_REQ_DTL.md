@@ -16,9 +16,9 @@
 | 3 | | PTY1_ACNT_SEQ | 1순위계좌순번 | NUMBER | Y | |
 | 4 | | PTY2_ACNT_SEQ | 2순위계좌순번 | NUMBER | Y | |
 | 5 | | RSV_CHRG_MTHD_GBCD | 예약충전방법구분코드 | VARCHAR2(2) | N | |
-| 6 | | RSV_CHRG_PRID_GBCD | 예약충전주기구분코드 | VARCHAR2(2) | Y | |
-| 7 | | RSV_CHRG_DLU_GBCD | 예약충전일구분코드 | VARCHAR2(2) | Y | |
-| 8 | | RSV_CHRG_DLU | 예약충전일 | VARCHAR2(2) | Y | |
+| 6 | | RSV_CHRG_PRID_GBCD | 예약충전주기구분코드 | VARCHAR2(2) | Y | 01=매주, 02=매월 (`공통코드.md` 참조, 2026-09 실데이터로 정정됨) |
+| 7 | | RSV_CHRG_DLU_GBCD | 예약충전일구분코드 | VARCHAR2(2) | Y | `CM_CD_MST`(CSF_CD='RSV_CHRG_DLU_GBCD') 참조: 01=일~07=토(요일, 일요일부터 시작), 08=말일, 09=직접입력 |
+| 8 | | RSV_CHRG_DLU | 예약충전일 | VARCHAR2(2) | Y | RSV_CHRG_DLU_GBCD='09'(직접입력)일 때만 유효 (1~28만 허용. 29일 이후는 '말일'(08) 사용) |
 | 9 | | RSV_BSIC_AMT_GBCD | 예약기준금액구분코드 | VARCHAR2(2) | Y | |
 | 10 | | RSV_BSIC_AMT | 예약기준금액 | NUMBER | N | |
 | 11 | | ACNT_CHRG_AMT | 계좌충전금액 | NUMBER | N | |

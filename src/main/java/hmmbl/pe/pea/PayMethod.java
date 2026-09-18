@@ -12,7 +12,12 @@ public enum PayMethod {
     CARD("CARD", "01", "107001", "card", PropertyGroup.CARD),
     KAKAOPAY("KAKAOPAY", "10", "107002", "card", PropertyGroup.SIMP),
     NAVERPAY("NAVERPAY", "11", "107003", "card", PropertyGroup.SIMP),
-    BILL("BILL", "82", "107004", "billing", PropertyGroup.BILLING);
+    // 빌링(billing) 방식은 예약충전/자동충전이 같은 PG 연동(BILLING 그룹)을 쓰지만
+    // PREP_CHRG_STLM_GBCD는 서로 다름(82/83) - 회사 실소스(PEAPrepPointDAO 캡처) 확인 결과.
+    // 기존엔 BILL 하나로 뭉쳐서 82로만 둬서, 이 값을 쓰는 issueBillingKey/requestAutoCharge/
+    // cancelAutoCharge(전부 자동충전 전용 메서드)가 실제로는 83을 써야 하는데 82를 쓰고 있었음(정정).
+    BILL_RSV("BILL_RSV", "82", "107004", "billing", PropertyGroup.BILLING),   // 예약충전용 빌링
+    BILL_AUTO("BILL_AUTO", "83", "107004", "billing", PropertyGroup.BILLING); // 자동충전용 빌링
 
     private final String code;
     private final String prepChrgStlmGbcd;

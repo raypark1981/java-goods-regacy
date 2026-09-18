@@ -22,7 +22,7 @@
           , CHG_DTM
         ) VALUES (
             #{mcustNo}
-          , AP_CUST_OTC_CRE_HIS_SEQ.NEXTVAL
+          , #{otcCreSeq}
           , #{otcBcdCd}
           , #{issuDtm}
           , #{vlidEndDtm}
@@ -36,6 +36,13 @@
           , TO_CHAR(SYSDATE, 'YYYYMMDDHH24MISS')
         )
     </insert>
+
+    <select id="selectMaxOtcCreSeq" parameterType="String" resultType="java.util.Map">
+        /* PEAOtcDAO.selectMaxOtcCreSeq */
+        SELECT MAX(OTC_CRE_SEQ) AS OTC_CRE_SEQ
+        FROM AP_CUST_OTC_CRE_HIS
+        WHERE MCUST_NO = #{mcustNo}
+    </select>
 
     <select id="selectOtcCreHisByCode" parameterType="String" resultType="hmmbl.pe.pea.vo.PEAOtcCreHisVO">
         /* PEAOtcDAO.selectOtcCreHisByCode */
@@ -80,5 +87,13 @@
             AND OTC_CRE_SEQ = #{otcCreSeq}
             AND USE_YN = 'N'
     </update>
+
+    <select id="selectCustExists" parameterType="String" resultType="Integer">
+        /* PEAOtcDAO.selectCustExists */
+        SELECT 1
+        FROM CU_CUST_INF
+        WHERE MCUST_NO = #{mcustNo}
+        FETCH FIRST 1 ROWS ONLY
+    </select>
 
 </mapper>

@@ -79,6 +79,13 @@
         <servlet-name>dispatcher</servlet-name>
         <url-pattern>/v3/api-docs/*</url-pattern>
     </servlet-mapping>
+    <servlet-mapping>
+        <servlet-name>dispatcher</servlet-name>
+        <!-- 루트("/") 접속 시 404 방지용. dispatcher-servlet.xml에 <mvc:default-servlet-handler/>가
+             이미 있어서 정적 리소스 요청은 그쪽으로 안전하게 폴백됨. 루트는 springdoc의
+             SwaggerUiHome(GET "/")이 받아서 /swagger-ui/index.html로 리다이렉트해줌. -->
+        <url-pattern>/</url-pattern>
+    </servlet-mapping>
 
     <!-- ============================================ -->
     <!-- 4. 기본 페이지 설정                          -->

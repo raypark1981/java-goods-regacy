@@ -196,6 +196,19 @@ public class PEAAutoChargeController extends BaseController {
         }
     }
 
+    /** 등록계좌 삭제. */
+    @Operation(summary = "등록계좌 삭제", description = "충전계좌를 삭제한다. 자동충전/예약충전에 사용 중인 계좌는 삭제할 수 없다. 삭제 후 갱신된 목록을 반환한다.")
+    @RequestMapping(value = "/chrgAcntDelete.nhd", method = RequestMethod.POST)
+    @ResponseBody
+    public ResultData<List<PEAAutoChargeVO>> deleteChrgAcnt(@RequestBody PEAAutoChargeReq.ChrgAcntDelete reqVO) {
+        try {
+            return ResultData.success(peaAutoChargeService.deleteChrgAcnt(reqVO));
+        } catch (Exception e) {
+            logger.error("등록계좌 삭제 실패 - mcustNo: {}, acntSeq: {}", reqVO.getMcustNo(), reqVO.getAcntSeq(), e);
+            return ResultData.fail(e.getMessage());
+        }
+    }
+
     /** 빌링 인증창 테스트 버튼 화면. */
     @RequestMapping(value = "/billingAuthPage.nhd", method = RequestMethod.GET)
     public String billingAuthPage() {

@@ -37,8 +37,7 @@ public class OtcOpenApiController extends BaseController {
     @Operation(summary = "OTC 발급 (파트너용)", description = "API 키 확인 후 hmmbl 내부 OTC 발급 API를 호출한다.")
     @RequestMapping(value = "/issue", method = RequestMethod.POST)
     @ResponseBody
-    public ResultData<OtcOpenApiResVO.Issue> issueOtc(
-            @Parameter(description = "파트너 API 키") @RequestHeader("X-API-KEY") String apiKey,
+    public ResultData<OtcOpenApiResVO.Issue> issueOtc(@Parameter(description = "파트너 API 키") @RequestHeader("X-API-KEY") String apiKey,
             @RequestBody OtcOpenApiReq.Issue reqVO) {
         try {
             ResultData<OtcOpenApiResVO.Issue> result = ResultData.success(otcOpenApiService.issueOtc(apiKey, reqVO));

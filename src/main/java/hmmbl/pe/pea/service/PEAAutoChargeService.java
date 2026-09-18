@@ -45,6 +45,12 @@ public interface PEAAutoChargeService {
     /** 포인트 사용 우선순위 설정. 값이 실제로 바뀐 경우에만 갱신 + 변경이력을 남긴다. */
     List<PEAPntPriorityVO> setPntPriority(PEAAutoChargeReq.PntPrioritySet reqVO, HttpServletRequest request) throws Exception;
 
-    /** 고객별 등록계좌 목록 조회. */
+    /** 고객별 등록계좌 목록 조회. 계좌별 자동/예약충전 사용여부·삭제가능여부 포함. */
     List<PEAAutoChargeVO> getChrgAcntList(PEAAutoChargeReq.ChrgAcntInquiry reqVO) throws Exception;
+
+    /**
+     * 충전계좌 삭제. 자동충전/예약충전에 사용 중인 계좌는 삭제할 수 없다(예외).
+     * 삭제 후 갱신된 계좌 목록을 반환한다.
+     */
+    List<PEAAutoChargeVO> deleteChrgAcnt(PEAAutoChargeReq.ChrgAcntDelete reqVO) throws Exception;
 }

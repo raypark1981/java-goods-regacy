@@ -46,4 +46,22 @@ public class PEAAutoChargeVO extends BaseVo {
 
     @Schema(description = "변경자IP", example = "127.0.0.1")
     private String chgpIp;
+
+    // ── 계좌 삭제 가능 여부 판단용 플래그 (selectChrgAcntList 에서 계산해서 내려줌) ──
+
+    @Schema(description = "자동충전 사용계좌 여부 (Y=이 계좌가 자동충전 1/2순위로 사용 중이라 삭제 불가)", example = "N")
+    private String autoChrgUseYn;
+
+    @Schema(description = "예약충전 사용계좌 여부 (Y=이 계좌가 예약충전에 사용 중이라 삭제 불가)", example = "N")
+    private String rsvChrgUseYn;
+
+    /**
+     * 삭제 가능 여부. 자동충전/예약충전 어디에도 안 걸려 있으면 "Y".
+     * DB 컬럼이 아니라 autoChrgUseYn / rsvChrgUseYn 로부터 파생되는 값이라 getter 로 계산한다.
+     */
+    @Schema(description = "삭제 가능 여부 (자동/예약충전 어디에도 안 걸려 있으면 Y)", example = "Y")
+    public String getDeletableYn() {
+        boolean inUse = "Y".equals(autoChrgUseYn) || "Y".equals(rsvChrgUseYn);
+        return inUse ? "N" : "Y";
+    }
 }

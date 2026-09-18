@@ -186,4 +186,16 @@ public class PEAAutoChargeReq {
         @Schema(example = "TEST0001")
         private String mcustNo; // 통합고객번호
     }
+
+    @Getter
+    @Setter
+    public static class ChrgAcntDelete extends BaseVo {
+        private static final long serialVersionUID = 1L;
+
+        @Schema(example = "TEST0001")
+        private String mcustNo; // 통합고객번호
+
+        @Schema(example = "1")
+        private Integer acntSeq; // 삭제할 계좌 순번
+    }
 }

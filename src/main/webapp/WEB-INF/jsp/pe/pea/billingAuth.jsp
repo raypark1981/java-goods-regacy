@@ -11,7 +11,8 @@
 <button id="billingAuthBtn">계좌 등록하기 (빌링 인증)</button>
 
 <script>
-    var clientKey = "test_ck_oEjb0gm23PwN09yJm7Rg8pGwBJn5";
+    // MID: bill_q_hcash4 (이제석선임 공유, 2026-09-18) - 계좌이체(TRANSFER) 빌링 인증용 테스트 clientKey
+    var clientKey = "test_ck_0RnYX2w532EAEjKnKGDK8NeyqApQ";
     var customerKey = "customer_" + Date.now();
 
     var tossPayments = TossPayments(clientKey);
