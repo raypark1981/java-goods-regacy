@@ -29,8 +29,11 @@ public interface PEAAutoChargeDAO {
     /** 충전계좌 삭제 (하드 삭제). 자동/예약충전에 사용 중이면 서비스단에서 막은 뒤 호출한다. 삭제된 row 수 반환. */
     int deleteChrgAcnt(PEAAutoChargeVO acntVO);
 
-    /** 자동충전 등록계좌(1순위/2순위) 빌링키 목록 조회. 1순위, 2순위 순으로 정렬되어 내려온다. */
-    List<PEAAutoChargeVO> selectBillingKey(String mcustNo);
+    /**
+     * 자동충전 등록계좌 빌링키 조회. acntSeq를 주면 그 계좌 1건만, 안 주면(null) 1순위/2순위 전체를
+     * 1순위, 2순위 순으로 정렬해서 내려준다.
+     */
+    List<PEAAutoChargeVO> selectBillingKey(@Param("mcustNo") String mcustNo, @Param("acntSeq") Integer acntSeq);
 
     /** 고객 자동충전 신청 내역 등록. */
     void insertAutoChrgReqDtl(PEAAutoChrgReqDtlVO reqDtlVO);
@@ -52,6 +55,9 @@ public interface PEAAutoChargeDAO {
 
     /** 고객의 현재 PNT_TYPE_GBCD 조회. AP_CUST_PNT_INF에 고객 행이 없으면 null. */
     String selectCustPntTypeGbcd(String mcustNo);
+
+    /** 고객의 현재 가용포인트(AVLB_PNT, 잔액) 조회. AP_CUST_PNT_INF에 고객 행이 없으면 null. */
+    Integer selectAvlbPnt(String mcustNo);
 
     /** 포인트유형(우선순위) 선택지 목록 + 고객의 현재 선택 여부 조회. */
     List<PEAPntPriorityVO> selectPntPriorityList(String mcustNo);
@@ -76,9 +82,6 @@ public interface PEAAutoChargeDAO {
 
     /** 고객 예약충전 신청 내역 수정 (편집/해제 공용). 계좌/충전조건/DEL_YN을 포함해 전체 필드를 갱신한다. 실제 갱신된 row 수를 반환한다. */
     int updateRsvChrgReqDtl(PEARsvChrgReqDtlVO rsvChrgReqDtlVO);
-
-    /** 최대 충전 가능 금액 조회. TODO 하드코딩 -> 사용자 보유한도 조회 로직으로 교체 필요. */
-    int selectMaxChargeAmt();
 
     /** mcustNo + paymentKey로 원본 충전 이력 조회. 취소 요청 시 소유권 확인 및 원본 정보(orderId, 충전금액) 재사용에 사용. */
     PEAPntAutoChrgHisVO selectPntAutoChrgHisByPaymentKey(@Param("mcustNo") String mcustNo, @Param("paymentKey") String paymentKey);

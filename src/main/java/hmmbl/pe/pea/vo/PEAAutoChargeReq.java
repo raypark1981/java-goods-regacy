@@ -41,12 +41,6 @@ public class PEAAutoChargeReq {
         @Schema(example = "자동충전 테스트")
         private String orderName;     // 주문명
 
-        @Schema(example = "test@example.com")
-        private String customerEmail; // 고객 이메일
-
-        @Schema(example = "테스트")
-        private String customerName;  // 고객명
-
         @Schema(example = "TRANSFER")
         private String payMethod;     // 결제수단 (PayMethod 코드값)
     }
@@ -129,10 +123,10 @@ public class PEAAutoChargeReq {
         @Schema(example = "01", description = "예약충전주기구분코드 (매월/매주)")
         private String rsvChrgPridGbcd;
 
-        @Schema(example = "", description = "예약충전일구분코드 (월~금, 매주 선택 시)")
+        @Schema(example = "", description = "예약충전일구분코드 (01=일~07=토, 매주 선택 시만 입력)")
         private String rsvChrgDluGbcd;
 
-        @Schema(example = "15", description = "예약충전일 (1~30, 매월 선택 시)")
+        @Schema(example = "15", description = "예약충전일 (1~31, 매월 선택 시만 입력. 그 달에 없는 날은 말일에 충전)")
         private String rsvChrgDlu;
 
         @Schema(example = "01", description = "예약기준금액구분코드 (만원~30만원/직접입력)")
@@ -142,7 +136,7 @@ public class PEAAutoChargeReq {
         private Integer rsvBsicAmt;      // 예약기준금액
 
         @Schema(example = "30000")
-        private Integer acntChrgAmt;     // 계좌충전금액
+        private Integer rsvChrgAmt;      // 예약충전금액 (배치가 결제할 고정 금액)
     }
 
     @Getter

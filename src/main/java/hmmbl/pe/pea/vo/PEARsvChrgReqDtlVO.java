@@ -32,15 +32,15 @@ public class PEARsvChrgReqDtlVO extends BaseVo {
     private String rsvChrgMthdGbcd;    // 예약충전방법구분코드 (금액부족/지정일)
     private String rsvChrgPridGbcd;    // 예약충전주기구분코드 (매월/매주)
     private String rsvChrgPridNm;      // 예약충전주기명 (CM_CD_MST 조인, 예: 매월/매주)
-    // 예약충전일구분코드 (CM_CD_MST, CSF_CD='RSV_CHRG_DLU_GBCD'): 01=일~07=토(요일, 일요일부터 시작), 08=말일, 09=직접입력
-    // 01~08이면 이 값 자체로 날짜가 확정됨(rsvChrgDlu 불필요). 09(직접입력)일 때만 rsvChrgDlu를 같이 봐야 함.
+    // 예약충전일구분코드 (CM_CD_MST, CSF_CD='RSV_CHRG_DLU_GBCD'): 01=일~07=토(요일, 일요일부터 시작) - 매주(01) 전용.
+    // 08=말일/09=직접입력은 폐지(2026-10-07). 매월(02)은 이 값을 비우고 rsvChrgDlu(1~31)만 쓴다.
     // 주의: ISO DayOfWeek(1=월~7=일)와 시작 요일이 달라서 그대로 변환하면 안 됨 - PEAAutoChargeServiceImpl.parseWeekdayGbcd() 참조.
     private String rsvChrgDluGbcd;
     private String rsvChrgDluGbcdNm;   // 예약충전일구분명 (CM_CD_MST 조인 - 예: 월/말일/직접입력)
-    private String rsvChrgDlu;         // 예약충전일 (1~28) - rsvChrgDluGbcd='09'(직접입력)일 때만 유효. 29 이상은 '말일'(08)을 쓰도록 등록 시 막음
+    private String rsvChrgDlu;         // 예약충전일 (1~31) - 매월(02) 전용. 그 달에 없는 날은 말일에 실행. 매주는 비워야 함
     private String rsvBsicAmtGbcd;     // 예약기준금액구분코드 (만원~30만원/직접입력)
     private Integer rsvBsicAmt;        // 예약기준금액
-    private Integer acntChrgAmt;       // 계좌충전금액
+    private Integer rsvChrgAmt;        // 예약충전금액 (배치가 결제할 고정 금액)
 
     // 아래 둘은 DB 컬럼이 아니라 조회 시 서비스단에서 계산해서 채워주는 화면 표시용 값.
     private String rsvChrgScheduleNm;  // 충전 일정 표시문구 (예: "매월 말일 오전 00시", "매주 월요일 오전 00시")

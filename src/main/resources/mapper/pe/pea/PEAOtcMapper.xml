@@ -88,9 +88,11 @@
             AND USE_YN = 'N'
     </update>
 
-    <select id="selectCustExists" parameterType="String" resultType="Integer">
-        /* PEAOtcDAO.selectCustExists */
-        SELECT 1
+    <select id="selectCustInfo" parameterType="String" resultType="hmmbl.pe.pea.vo.CustInfoVO">
+        /* PEAOtcDAO.selectCustInfo */
+        SELECT
+            CUST_NM     AS custNm
+          , EMAIL_ADDR  AS emailAddr
         FROM CU_CUST_INF
         WHERE MCUST_NO = #{mcustNo}
         FETCH FIRST 1 ROWS ONLY

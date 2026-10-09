@@ -14,6 +14,7 @@ public class PEAPntAutoChrgHisVO extends BaseVo {
     private static final long serialVersionUID = 1L;
 
     private String mcustNo;            // 고객번호
+    private String tranTypeGbcd;       // 거래유형구분코드 (10=적립, 20=적립취소)
     private String paymentKey;         // 결제키 (토스 paymentKey)
     private String orderId;            // 주문ID (토스 orderId)
     private String chrgTypeGbcd;       // 충전유형구분코드
@@ -21,7 +22,6 @@ public class PEAPntAutoChrgHisVO extends BaseVo {
     private String rsvChrgPrdGbcd;     // 예약충전주기구분코드
     private String rsvChrgDtGbcd;      // 예약충전일구분코드
     private String rsvBsicAmtGbcd;     // 예약기준금액구분코드
-    private Integer acntChrgAmt;       // 계좌충전금액
     private Integer realChrgAmt;       // 실충전금액
     private Integer acntSeq;           // 계좌순번
     private String bankGbcd;           // 은행구분코드

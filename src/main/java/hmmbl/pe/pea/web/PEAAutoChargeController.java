@@ -15,7 +15,7 @@ import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Controller;
-import org.springframework.ui.Model;
+import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -23,6 +23,8 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseBody;
 
 import javax.servlet.http.HttpServletRequest;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 /**
@@ -37,6 +39,45 @@ public class PEAAutoChargeController extends BaseController {
     private static final Logger logger = LoggerFactory.getLogger(PEAAutoChargeController.class);
 
     private final PEAAutoChargeService peaAutoChargeService;
+
+    // Next.js 프론트엔드 주소. authKey→빌링키 발급까지 마친 뒤 이 주소의 결과 화면으로 돌려보낸다.
+    // TODO 배포 환경마다 도메인이 달라질 수 있어 나중에 application.properties/환경변수로 빼는 걸 추천.
+    private static final String FRONTEND_TOSS_GATE_COMPLETE_URL = "http://localhost:3000/etc/toss-gate/complete";
+
+    /**
+     * 빌링 인증 완료 처리 (프론트엔드 직접 호출용 - 실험적 대안 경로).
+     *
+     * <p><b>왜 만들었나:</b> {@code billingAuthResultPage}(아래, {@code billingAuthResult.nhd})는
+     * "브라우저 리다이렉트"로 결과를 알려주는 방식이라 Next.js 쪽에서 착지 페이지(result) →
+     * 이 자바 리다이렉트 → 또 다른 착지 페이지(complete)를 거쳐야 했다. 대신 Next.js의 착지
+     * 페이지가 axios로 이 API를 **직접 호출**해서 JSON으로 바로 결과를 받으면 페이지 이동 없이
+     * 그 자리에서 끝낼 수 있다. 이건 CORS(`@CrossOrigin`)로 정상 허용되는 "데이터 요청"이라,
+     * (redirect 방식에서 문제였던) cross-origin iframe의 top-frame navigation 제약과 무관하다.
+     *
+     * <p>로직은 {@link #issueBillingKey}와 완전히 동일하다 (같은 서비스 메서드 호출). 이름을
+     * 분리하고 {@code billingAuthIssue.nhd}는 건드리지 않은 이유는, 그쪽이 다른 용도로도 쓰일 수
+     * 있어 CORS를 얹는 등의 변경으로 영향 주고 싶지 않아서다.
+     *
+     * <p><b>실험적 경로 표시:</b> 이 방식이 잘 안 되면 Next.js {@code toss-gate/page.tsx}의
+     * successUrl 착지 경로만 {@code /etc/toss-gate/result}로 되돌리면 바로 기존에 검증된
+     * 리다이렉트 경유 방식({@code billingAuthResult.nhd} + result/complete 페이지)으로 복귀된다.
+     * 그 기존 경로는 전부 그대로 남겨뒀다.
+     */
+    @Operation(summary = "빌링 인증 완료 처리(프론트 직접 호출)", description = "authKey/customerKey로 빌링키를 발급하고 결과를 JSON으로 바로 반환한다.")
+    @RequestMapping(value = "/billingAuthComplete.nhd", method = RequestMethod.POST)
+    @ResponseBody
+    @CrossOrigin(origins = "http://localhost:3000")
+    public ResultData<PEAAutoChargeResVO> billingAuthComplete(@RequestBody PEAAutoChargeReq.BillingAuthIssue reqVO, HttpServletRequest request) {
+        try {
+            PEAAutoChargeResVO resVO = peaAutoChargeService.issueBillingKey(reqVO, request);
+            logger.info("빌링키 발급 성공(프론트 직접 호출) - mcustNo: {}", resVO.getMcustNo());
+            return ResultData.success(resVO);
+        } catch (Exception e) {
+            logger.error("빌링키 발급 실패(프론트 직접 호출) - authKey: {}, customerKey: {}",
+                    reqVO.getAuthKey(), reqVO.getCustomerKey(), e);
+            return ResultData.fail(e.getMessage());
+        }
+    }
 
     /** 빌링키 발급 및 저장. 토스 인증 완료 후 authKey + customerKey로 billingKey를 발급받아 DB에 저장한다. */
     @Operation(summary = "빌링키 발급", description = "토스 계좌 인증 완료 후 billingKey를 발급받아 저장한다.")
@@ -215,18 +256,27 @@ public class PEAAutoChargeController extends BaseController {
         return "pe/pea/billingAuth";
     }
 
-    /** 빌링 인증 결과 수신 화면. successUrl로 돌아온 authKey를 그 자리에서 바로 빌링키 발급에 소진한다. */
+    /**
+     * 빌링 인증 결과 수신. successUrl로 돌아온 authKey를 그 자리에서 바로 빌링키 발급에 소진하고,
+     * 결과를 프론트엔드(Next.js) {@code /etc/toss-gate/complete} 화면으로 리다이렉트해서 알려준다.
+     *
+     * <p>2026-09 변경: 원래는 이 컨트롤러가 직접 {@code pe/pea/billingAuthResult} JSP를 그려서
+     * 보여줬는데, 프론트가 Next.js로 옮겨가면서 그 화면도 프론트 쪽으로 옮겼다. 빌링키 자체는
+     * 민감정보라 URL에 실어보내지 않고, 성공/실패 여부와 최소한의 정보(mcustNo, 실패 메시지)만
+     * 쿼리 파라미터로 넘긴다. 실제 등록된 계좌/카드 정보는 프론트가 별도 인증된 조회 API
+     * ({@code chrgAcntList.nhd} 등)로 다시 조회해서 보여주는 걸 권장한다.
+     */
     @RequestMapping(value = "/billingAuthResult.nhd", method = RequestMethod.GET)
     public String billingAuthResultPage(
             @RequestParam(required = false) String authKey,
             @RequestParam(required = false) String customerKey,
             @RequestParam(required = false) String message,
-            Model model,
             HttpServletRequest request) {
 
         if (authKey == null || customerKey == null) {
-            model.addAttribute("issueMessage", "인증 실패: " + message);
-            return "pe/pea/billingAuthResult";
+            logger.warn("빌링 인증 실패로 수신 - message: {}", message);
+            return redirect(FRONTEND_TOSS_GATE_COMPLETE_URL
+                    + "?status=fail&message=" + encodeQueryValue("인증 실패: " + message));
         }
 
         // TODO 나중에 세션정보(로그인 회원번호)에서 받아야 함. 현재는 테스트용 고정값.
@@ -241,13 +291,19 @@ public class PEAAutoChargeController extends BaseController {
 
         try {
             PEAAutoChargeResVO resVO = peaAutoChargeService.issueBillingKey(reqVO, request);
-            model.addAttribute("issueMessage", "빌링키 발급 성공 - mcustNo: " + resVO.getMcustNo());
-            model.addAttribute("mcustNo", resVO.getMcustNo());
+            logger.info("빌링키 발급 성공 - mcustNo: {}", resVO.getMcustNo());
+            return redirect(FRONTEND_TOSS_GATE_COMPLETE_URL
+                    + "?status=success&mcustNo=" + encodeQueryValue(resVO.getMcustNo()));
         } catch (Exception e) {
-            model.addAttribute("issueMessage", "빌링키 발급 실패: " + e.getMessage());
+            logger.error("빌링키 발급 실패 - authKey: {}, customerKey: {}", authKey, customerKey, e);
+            return redirect(FRONTEND_TOSS_GATE_COMPLETE_URL
+                    + "?status=fail&message=" + encodeQueryValue("빌링키 발급 실패: " + e.getMessage()));
         }
+    }
 
-        return "pe/pea/billingAuthResult";
+    /** 리다이렉트 URL 쿼리 파라미터 값을 안전하게 인코딩한다 (한글/특수문자 대비). */
+    private String encodeQueryValue(String value) {
+        return value == null ? "" : URLEncoder.encode(value, StandardCharsets.UTF_8);
     }
 
     /** 자동충전 결제 테스트 화면. */

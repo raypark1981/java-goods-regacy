@@ -2,6 +2,7 @@ package hmmbl.pe.pea.service.impl;
 
 import hmmbl.pe.pea.service.PEAOtcService;
 import hmmbl.pe.pea.service.dao.PEAOtcDAO;
+import hmmbl.pe.pea.vo.CustInfoVO;
 import hmmbl.pe.pea.vo.PEAOtcCreHisVO;
 import hmmbl.pe.pea.vo.PEAOtcReq;
 import hmmbl.pe.pea.vo.PEAOtcResVO;
@@ -142,8 +143,8 @@ public class PEAOtcServiceImpl implements PEAOtcService {
         if (mcustNo == null || mcustNo.isEmpty()) {
             throw new IllegalStateException("통합회원번호가 없습니다.");
         }
-        Integer exists = peaOtcDAO.selectCustExists(mcustNo);
-        if (exists == null) {
+        CustInfoVO custInfo = peaOtcDAO.selectCustInfo(mcustNo);
+        if (custInfo == null) {
             logger.warn("존재하지 않는 고객 - mcustNo: {}", mcustNo);
             throw new IllegalStateException("존재하지 않는 고객입니다.");
         }

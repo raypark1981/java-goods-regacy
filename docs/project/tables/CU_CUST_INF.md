@@ -19,8 +19,14 @@
 | 6 | | CHGP_ID | 변경자ID | VARCHAR2(100) | N | |
 | 7 | | CHGP_IP | 변경자IP | VARCHAR2(50) | N | |
 | 8 | | CHG_DTM | 변경일시 | VARCHAR2(14) | N | yyyyMMddHHmmss |
+| 9 | | CUST_NM | 고객명 | VARCHAR2(100) | Y | 2026-09-30 추가 |
+| 10 | | EMAIL_ADDR | 이메일주소 | VARCHAR2(100) | Y | 2026-09-30 추가 |
 
 > **주의**: 실제 회사 `CU_CUST_INF`는 이름/생년월일/CI연계정보 등 훨씬 많은 고객 속성을 가진 핵심 마스터일 가능성이 높다. 여기선 "고객 존재 여부 확인"이라는 좁은 목적으로만 최소 컬럼을 만들었다.
+>
+> **2026-09-30 갱신**: `CUST_NM`(고객명), `EMAIL_ADDR`(이메일주소) 컬럼 추가. sbatch-api의 예약충전 배치가
+> 토스 빌링 결제 요청(`customerName`/`customerEmail`) 시 이 테이블에서 직접 조회해서 채우기 위함 —
+> 자동충전(`PEAAutoChargeReq.Charge`)처럼 요청 파라미터로 받는 게 아니라 배치라 요청자가 없어서 조회 방식을 씀.
 
 ## CREATE TABLE (로컬 스켈레톤 DB용)
 
@@ -34,6 +40,8 @@ CREATE TABLE CU_CUST_INF (
     CHGP_ID   VARCHAR2(100) NOT NULL,
     CHGP_IP   VARCHAR2(50)  NOT NULL,
     CHG_DTM   VARCHAR2(14)  NOT NULL,
+    CUST_NM   VARCHAR2(100) NULL,
+    EMAIL_ADDR VARCHAR2(100) NULL,
     CONSTRAINT PK_CU_CUST_INF PRIMARY KEY (MCUST_NO)
 );
 ```
@@ -41,11 +49,11 @@ CREATE TABLE CU_CUST_INF (
 ## 시드 데이터
 
 ```sql
-INSERT INTO CU_CUST_INF (MCUST_NO, MOPH_NO, RGST_ID, RGST_IP, REG_DTM, CHGP_ID, CHGP_IP, CHG_DTM)
-VALUES ('TEST0001', '01000000001', 'SYSTEM', '127.0.0.1', TO_CHAR(SYSDATE,'YYYYMMDDHH24MISS'), 'SYSTEM', '127.0.0.1', TO_CHAR(SYSDATE,'YYYYMMDDHH24MISS'));
+INSERT INTO CU_CUST_INF (MCUST_NO, MOPH_NO, RGST_ID, RGST_IP, REG_DTM, CHGP_ID, CHGP_IP, CHG_DTM, CUST_NM, EMAIL_ADDR)
+VALUES ('TEST0001', '01000000001', 'SYSTEM', '127.0.0.1', TO_CHAR(SYSDATE,'YYYYMMDDHH24MISS'), 'SYSTEM', '127.0.0.1', TO_CHAR(SYSDATE,'YYYYMMDDHH24MISS'), '테스트일', 'test0001@example.com');
 
-INSERT INTO CU_CUST_INF (MCUST_NO, MOPH_NO, RGST_ID, RGST_IP, REG_DTM, CHGP_ID, CHGP_IP, CHG_DTM)
-VALUES ('TEST0002', '01000000002', 'SYSTEM', '127.0.0.1', TO_CHAR(SYSDATE,'YYYYMMDDHH24MISS'), 'SYSTEM', '127.0.0.1', TO_CHAR(SYSDATE,'YYYYMMDDHH24MISS'));
+INSERT INTO CU_CUST_INF (MCUST_NO, MOPH_NO, RGST_ID, RGST_IP, REG_DTM, CHGP_ID, CHGP_IP, CHG_DTM, CUST_NM, EMAIL_ADDR)
+VALUES ('TEST0002', '01000000002', 'SYSTEM', '127.0.0.1', TO_CHAR(SYSDATE,'YYYYMMDDHH24MISS'), 'SYSTEM', '127.0.0.1', TO_CHAR(SYSDATE,'YYYYMMDDHH24MISS'), '테스트이', 'test0002@example.com');
 ```
 
 기존 테스트에서 쓰던 `TEST0001`, `TEST0002`를 그대로 시드해서, 고객 존재 검증이 추가돼도 기존 테스트 흐름이 깨지지 않도록 했다.

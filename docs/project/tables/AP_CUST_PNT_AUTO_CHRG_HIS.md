@@ -10,6 +10,10 @@
 ## 컬럼 정의
 
 > **2026-08-18 갱신**: 실제 DB(DB 클라이언트 조회 캡처, 컬럼명은 직접 확인 완료) 기준으로 재정리. 실제 테이블은 `LOG_ID`/`EXEC_DTM`/`MCUST_NO`를 제외한 전 컬럼이 `Nullable=Y`로 배포되어 있음(이전 설계안의 NOT NULL 다수와 다름).
+>
+> **2026-10-08 갱신**: 실제 테이블에서 `ACNT_CHRG_AMT`(계좌충전금액) 컬럼이 없어지고 금액은 `REAL_CHRG_AMT`(실충전금액) 하나만 쓴다. 충전 성공은 결제 금액, 실패는 0, 취소 성공은 취소된 금액을 넣고 충전/취소 구분은 `TRAN_TYPE_GBCD`(10/20)로 한다. 로컬 DB엔 기존 데이터 보존을 위해 컬럼만 남아 있고(NULL 허용) 코드는 더 이상 쓰지 않는다.
+>
+> **2026-09-30 갱신**: `TRAN_TYPE_GBCD`(거래유형구분코드: 10=적립, 20=적립취소), `REQ_SEQ`(예약충전 신청 SEQ) 두 컬럼이 실제 테이블에 추가됨.
 
 | 순번 | Key | 컬럼명 | 설명 | Type | Nullable | 비고 |
 |------|-----|--------|------|------|----------|------|
@@ -23,7 +27,7 @@
 | 8 | | RSV_CHRG_PRD_GBCD | 예약충전주기구분코드 | VARCHAR2(2 BYTE) | Y | 매월/매주 |
 | 9 | | RSV_CHRG_DLU_GBCD | 예약충전일구분코드 | VARCHAR2(2 BYTE) | Y | 확인 완료. 기존 문서엔 `RSV_CHRG_DT_GBCD`로 잘못 기재돼 있었음 |
 | 10 | | RSV_BSIC_AMT_GBCD | 예약기준금액구분코드 | VARCHAR2(2 BYTE) | Y | |
-| 11 | | ACNT_CHRG_AMT | 계좌충전금액 | NUMBER | Y | |
+| 11 | | ~~ACNT_CHRG_AMT~~ | ~~계좌충전금액~~ | NUMBER | Y | **삭제됨 (2026-10-08)** - `REAL_CHRG_AMT` 로 통합 |
 | 12 | | REAL_CHRG_AMT | 실충전금액 | NUMBER | Y | |
 | 13 | | ACNT_SEQ | 계좌순번 | NUMBER | Y | |
 | 14 | | BANK_GBCD | 은행구분코드 | VARCHAR2(4 BYTE) | Y | |
@@ -32,6 +36,8 @@
 | 17 | | ERR_CD | 오류코드 | VARCHAR2(10 BYTE) | Y | |
 | 18 | | ERR_MSG_CNTN | 오류메시지내용 | VARCHAR2(300 BYTE) | Y | |
 | 19 | | BANK_ACNT_NM | 은행계좌이름 | VARCHAR2(20 BYTE) | Y | `insertAutoChrgHis` 코드에 반영 완료 |
+| 20 | | TRAN_TYPE_GBCD | 거래유형구분코드 | VARCHAR2(2 BYTE) | Y | 적립(10)/적립취소(20). 2026-09-30 컬럼 추가 확인 |
+| 21 | FK | REQ_SEQ | 예약충전신청SEQ | NUMBER | Y | `AP_CUST_RSV_CHRG_REQ_DTL.REQ_SEQ` 참조 추정. 2026-09-30 컬럼 추가 확인 |
 
 ---
 
@@ -51,7 +57,6 @@ CREATE TABLE AP_CUST_PNT_AUTO_CHRG_HIS (
     RSV_CHRG_PRD_GBCD   VARCHAR2(2)    NULL,      -- 예약충전주기구분코드
     RSV_CHRG_DLU_GBCD   VARCHAR2(2)    NULL,      -- 예약충전일구분코드
     RSV_BSIC_AMT_GBCD   VARCHAR2(2)    NULL,      -- 예약기준금액구분코드
-    ACNT_CHRG_AMT       NUMBER         NULL,      -- 계좌충전금액
     REAL_CHRG_AMT       NUMBER         NULL,      -- 실충전금액
     ACNT_SEQ            NUMBER         NULL,      -- 계좌순번
     BANK_GBCD           VARCHAR2(4)    NULL,      -- 은행구분코드
@@ -60,6 +65,8 @@ CREATE TABLE AP_CUST_PNT_AUTO_CHRG_HIS (
     ERR_CD              VARCHAR2(10)   NULL,      -- 오류코드
     ERR_MSG_CNTN        VARCHAR2(300)  NULL,      -- 오류메시지내용
     BANK_ACNT_NM        VARCHAR2(20)   NULL,      -- 은행계좌이름
+    TRAN_TYPE_GBCD      VARCHAR2(2)    NULL,      -- 거래유형구분코드 (10=적립, 20=적립취소)
+    REQ_SEQ             NUMBER         NULL,      -- 예약충전신청SEQ
     CONSTRAINT PK_AP_CUST_PNT_AUTO_CHRG_HIS PRIMARY KEY (LOG_ID)
 );
 
@@ -144,7 +151,7 @@ SELECT * FROM AP_CUST_PNT_AUTO_CHRG_HIS WHERE MCUST_NO = 'TEST0001' ORDER BY EXE
 | cancels[0].cancelReason | 자동충전 결제 취소 | N | 우리가 보낸 값이 그대로 돌아온 것, 이미 알고 있음 |
 | balanceAmount | 0 | N | totalAmount - cancelAmount로 계산 가능, 중복 |
 | lastTransactionKey | txrd_a01m0762ftgxghxgvh3kge5600s | N | `cancels[0].transactionKey`와 동일값, 중복 |
-| totalAmount | 30000 | N | 원본 충전 이력(`ACNT_CHRG_AMT`)에 이미 저장돼 있음, 중복 |
+| totalAmount | 30000 | N | 원본 충전 이력(`REAL_CHRG_AMT`)에 이미 저장돼 있음, 중복 |
 | approvedAt / requestedAt | 2026-08-16T22:48:47+09:00 | N | 원본 충전 시각 그대로 돌아온 것, 원본 이력에 이미 있음 |
 | cashReceipts[0].receiptUrl | https://dashboard-sandbox.tosspayments.com/receipts/cash-receipt/... | N | 취소 현금영수증 안내 화면에 쓸 경우만 필요 |
 | cashReceipts[0].issueStatus | IN_PROGRESS | N | 상태값, 필요하면 조회 API로 재확인 가능 |

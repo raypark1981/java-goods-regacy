@@ -4,7 +4,9 @@ import hmmbl.pe.pea.PayMethod;
 import hmmbl.pe.pea.exception.AutoChargeException;
 import hmmbl.pe.pea.service.PEAAutoChargeService;
 import hmmbl.pe.pea.service.dao.PEAAutoChargeDAO;
+import hmmbl.pe.pea.service.dao.PEAOtcDAO;
 import hmmbl.pe.pea.util.PEAAutoChargeUtil;
+import hmmbl.pe.pea.vo.CustInfoVO;
 import hmmbl.pe.pea.vo.PEAAutoChargeReq;
 import hmmbl.pe.pea.vo.PEAAutoChargeResVO;
 import hmmbl.pe.pea.vo.PEAAutoChargeVO;
@@ -61,20 +63,22 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
     private static final String CHRG_TYPE_AUTO    = "01"; // 충전유형구분코드: 자동
     // 임시 확인
     private static final String RSV_GBCD_NA       = "00"; // 예약충전 전용 구분코드: 자동충전 건은 해당없음
-    // 문서(공통코드.md, PROC_RST_GBCD) 참조
+    // 문서(공통코드.md, PROC_RST_GBCD) 참조. PROC_RST_GBCD는 "이 요청 자체가 성공/실패했는지"만 나타내는
+    // 이진값이고(03=취소는 미확인 임시값이라 실존하지 않음, 삭제됨), 충전/취소 구분은 TRAN_TYPE_GBCD로 별도 표기한다.
     private static final String PROC_RST_SUCCESS  = "01"; // 처리결과구분코드: 성공
     // 문서(공통코드.md, PROC_RST_GBCD) 참조
     private static final String PROC_RST_FAIL     = "02"; // 처리결과구분코드: 실패
-    // 임시 확인 (취소 코드값은 위키 캡처에 없었음, 성공/실패만 확인됨)
-    private static final String PROC_RST_CANCEL   = "03"; // 처리결과구분코드: 취소
+
+    // AP_CUST_PNT_AUTO_CHRG_HIS.TRAN_TYPE_GBCD (2026-09-30 컬럼 추가) - 충전/취소 이력 구분용
+    private static final String TRAN_TYPE_CHRG        = "10"; // 거래유형구분코드: 적립(충전)
+    private static final String TRAN_TYPE_CHRG_CANCEL = "20"; // 거래유형구분코드: 적립취소(충전취소)
 
     // 문서(공통코드.md, RSV_CHRG_PRD_GBCD - 실컬럼명은 RSV_CHRG_PRID_GBCD) 참조
     // 2026-09 실제 데이터 확인 결과 01=매주, 02=매월로 확인됨 (기존 문서엔 반대로 잘못 적혀있었음, 정정)
+    private static final String RSV_CHRG_MTHD_BAL     = "01"; // 예약충전방법구분코드: 금액부족
+    private static final String RSV_CHRG_MTHD_SCHD    = "02"; // 예약충전방법구분코드: 지정일
     private static final String RSV_CHRG_PRID_WEEKLY  = "01"; // 예약충전주기구분코드: 매주
     private static final String RSV_CHRG_PRID_MONTHLY = "02"; // 예약충전주기구분코드: 매월
-    // 문서(CM_CD_MST.md, RSV_CHRG_DLU_GBCD - SQL Developer 실조회 확인) 참조
-    private static final String RSV_CHRG_DLU_LAST_DAY = "08"; // 예약충전일구분코드: 말일
-    private static final String RSV_CHRG_DLU_DIRECT   = "09"; // 예약충전일구분코드: 직접입력 (01~07은 요일코드 그대로 사용)
     private static final DateTimeFormatter YYYYMMDD_FORMATTER = DateTimeFormatter.ofPattern("yyyyMMdd");
 
     private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
@@ -82,6 +86,8 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
             .build();
 
     private final PEAAutoChargeDAO peaAutoChargeDAO;
+    // 토스 결제 요청용 고객명/이메일 조회(selectCustInfo)를 PEAOtc 쪽과 공용으로 쓰기 위해 의존.
+    private final PEAOtcDAO peaOtcDAO;
 
     /** 빌링키 발급 및 저장. */
     @Override
@@ -209,64 +215,56 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         PayMethod payMethod = PayMethod.of(reqVO.getPayMethod());
         logger.debug("requestAutoCharge payMethod: {}", payMethod);
 
-        List<PEAAutoChargeVO> billingAccounts = validationBillingKey(reqVO.getMcustNo());
+        // selectBillingKey는 1순위, 2순위 순으로 정렬해서 내려주므로 첫 번째가 1순위 계좌다.
+        // 2순위 재시도는 하지 않는다(예약충전 배치 쪽과 동일 방침) - 1순위만 시도.
+        PEAAutoChargeVO billingAcnt = validationBillingKey(reqVO.getMcustNo()).get(0);
 
-        int maxChargeAmt = peaAutoChargeDAO.selectMaxChargeAmt();
-        int chargeAmt = PEAAutoChargeUtil.calculateChargeAmount(reqVO.getChargeAmt(), maxChargeAmt);
-        logger.info("자동충전 금액 산정 완료 - mcustNo: {}, 요청금액: {}, 충전금액: {}",
-                reqVO.getMcustNo(), reqVO.getChargeAmt(), chargeAmt);
+        // AVLB_PNT(가용포인트)는 한도(50만/200만) - 현재잔액이 이미 반영되어 나오는 값이라
+        // 최대충전가능금액으로 그대로 쓰면 된다. 행이 없으면(포인트 이력 없음) 0으로 처리한다.
+        Integer avlbPnt = peaAutoChargeDAO.selectAvlbPnt(reqVO.getMcustNo());
+        int maxChargeableAmt = avlbPnt == null ? 0 : avlbPnt;
+        int chargeAmt = PEAAutoChargeUtil.calculateChargeAmount(reqVO.getChargeAmt(), maxChargeableAmt);
+        logger.info("자동충전 금액 산정 완료 - mcustNo: {}, 요청금액: {}, 최대충전가능금액(가용포인트): {}, 충전금액: {}",
+                reqVO.getMcustNo(), reqVO.getChargeAmt(), maxChargeableAmt, chargeAmt);
 
-        // 1순위 계좌로 결제 시도, 실패하면 2순위 계좌로 재시도한다.
-        PEAAutoChargeVO usedAcnt = null;
-        JSONObject tossPayment = null;
-        Exception lastFailure = null;
-        int attemptSeq = 0;
-
-        for (PEAAutoChargeVO acnt : billingAccounts) {
-            attemptSeq++;
-
-            Map<String, Object> attemptHisParams = new HashMap<>();
-            attemptHisParams.put("mcustNo", reqVO.getMcustNo());
-            attemptHisParams.put("chargeAmt", chargeAmt);
-            attemptHisParams.put("acntSeq", acnt.getAcntSeq());
-            attemptHisParams.put("bankGbcd", acnt.getBankGbcd());
-            attemptHisParams.put("acntNo", acnt.getAcntNo());
-            attemptHisParams.put("bankAcntNm", acnt.getBankAcntNm());
-
-            try {
-                tossPayment = requestTossBillingPayment(acnt, reqVO, chargeAmt);
-                usedAcnt = acnt;
-                break;
-            } catch (Exception e) {
-                lastFailure = e;
-                attemptHisParams.put("realChrgAmt", 0);
-                attemptHisParams.put("procRstGbcd", PROC_RST_FAIL);
-                attemptHisParams.put("errMsgCntn", e.getMessage());
-                insertAutoChrgHis(attemptHisParams);
-                logger.warn("빌링 결제 실패({}/{}번째 시도, acntSeq: {}), 다음 우선순위 계좌로 재시도 - mcustNo: {}",
-                        attemptSeq, billingAccounts.size(), acnt.getAcntSeq(), reqVO.getMcustNo());
-            }
+        // customerEmail/customerName은 요청 파라미터로 받지 않고 CU_CUST_INF에서 직접 조회해서 채운다.
+        // PEAOtcServiceImpl.validateCustExists()와 동일하게, 존재하지 않는 고객이면 여기서 중단한다.
+        CustInfoVO custInfo = peaOtcDAO.selectCustInfo(reqVO.getMcustNo());
+        if (custInfo == null) {
+            logger.warn("존재하지 않는 고객 - mcustNo: {}", reqVO.getMcustNo());
+            throw new IllegalStateException("존재하지 않는 고객입니다.");
         }
+        String customerEmail = custInfo.getEmailAddr();
+        String customerName = custInfo.getCustNm();
 
-        if (tossPayment == null) {
-            String errCd = lastFailure instanceof AutoChargeException
-                    ? ((AutoChargeException) lastFailure).getErrCd()
-                    : "BILLING_ALL_FAILED";
-            String message = String.format(
-                    "등록계좌 %d건 모두 자동충전 결제 실패 (마지막 시도 %d/%d번째, acntSeq=%d) - %s",
-                    billingAccounts.size(), attemptSeq, billingAccounts.size(),
-                    billingAccounts.get(attemptSeq - 1).getAcntSeq(),
-                    lastFailure == null ? "사유 미상" : lastFailure.getMessage());
-            throw new AutoChargeException(errCd, message, lastFailure);
+        JSONObject tossPayment;
+        try {
+            tossPayment = requestTossBillingPayment(billingAcnt, reqVO, chargeAmt, customerEmail, customerName);
+        } catch (Exception e) {
+            Map<String, Object> failHisParams = new HashMap<>();
+            failHisParams.put("mcustNo", reqVO.getMcustNo());
+            failHisParams.put("tranTypeGbcd", TRAN_TYPE_CHRG);
+            failHisParams.put("acntSeq", billingAcnt.getAcntSeq());
+            failHisParams.put("bankGbcd", billingAcnt.getBankGbcd());
+            failHisParams.put("acntNo", billingAcnt.getAcntNo());
+            failHisParams.put("bankAcntNm", billingAcnt.getBankAcntNm());
+            failHisParams.put("realChrgAmt", 0);
+            failHisParams.put("procRstGbcd", PROC_RST_FAIL);
+            failHisParams.put("errMsgCntn", e.getMessage());
+            insertAutoChrgHis(failHisParams);
+
+            String errCd = e instanceof AutoChargeException ? ((AutoChargeException) e).getErrCd() : "BILLING_FAILED";
+            String message = String.format("자동충전 결제 실패 (acntSeq=%d) - %s", billingAcnt.getAcntSeq(), e.getMessage());
+            throw new AutoChargeException(errCd, message, e);
         }
 
         Map<String, Object> hisParams = new HashMap<>();
         hisParams.put("mcustNo", reqVO.getMcustNo());
-        hisParams.put("chargeAmt", chargeAmt);
-        hisParams.put("acntSeq", usedAcnt.getAcntSeq());
-        hisParams.put("bankGbcd", usedAcnt.getBankGbcd());
-        hisParams.put("acntNo", usedAcnt.getAcntNo());
-        hisParams.put("bankAcntNm", usedAcnt.getBankAcntNm());
+        hisParams.put("tranTypeGbcd", TRAN_TYPE_CHRG);
+        hisParams.put("acntSeq", billingAcnt.getAcntSeq());
+        hisParams.put("bankGbcd", billingAcnt.getBankGbcd());
+        hisParams.put("acntNo", billingAcnt.getAcntNo());
+        hisParams.put("bankAcntNm", billingAcnt.getBankAcntNm());
 
         String paymentKey = (String) tossPayment.get("paymentKey");
         String orderId = (String) tossPayment.get("orderId");
@@ -296,8 +294,8 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         insertAutoChrgHis(hisParams);
 
         PEAAutoChargeResVO resVO = new PEAAutoChargeResVO();
-        resVO.setMcustNo(usedAcnt.getMcustNo());
-        resVO.setBillKey(usedAcnt.getBillKey());
+        resVO.setMcustNo(billingAcnt.getMcustNo());
+        resVO.setBillKey(billingAcnt.getBillKey());
         resVO.setPaymentKey(paymentKey);
         resVO.setOrderId(orderId);
         resVO.setStatus((String) tossPayment.get("status"));
@@ -309,8 +307,9 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
 
     /**
      * 자동충전 결제 이력(AP_CUST_PNT_AUTO_CHRG_HIS) 등록.
-     * params 키: mcustNo, paymentKey, orderId, chargeAmt(Integer), realChrgAmt(Integer),
-     *            acntSeq(Integer), bankGbcd, acntNo, bankAcntNm, procRstGbcd, errMsgCntn, errCd(선택, 없으면 실패 시 "TOSS_FAIL")
+     * params 키: mcustNo, tranTypeGbcd(TRAN_TYPE_CHRG/TRAN_TYPE_CHRG_CANCEL), paymentKey, orderId,
+     *            realChrgAmt(Integer, 실제 충전/취소 금액. 실패는 0), acntSeq(Integer), bankGbcd, acntNo, bankAcntNm,
+     *            procRstGbcd, errMsgCntn, errCd(선택, 없으면 실패 시 "TOSS_FAIL")
      */
     private void insertAutoChrgHis(Map<String, Object> params) {
         String procRstGbcd = (String) params.get("procRstGbcd");
@@ -319,12 +318,12 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
 
         PEAPntAutoChrgHisVO hisVO = new PEAPntAutoChrgHisVO();
         hisVO.setMcustNo((String) params.get("mcustNo"));
+        hisVO.setTranTypeGbcd((String) params.get("tranTypeGbcd"));
         hisVO.setPaymentKey((String) params.get("paymentKey"));
         hisVO.setOrderId((String) params.get("orderId"));
         hisVO.setChrgTypeGbcd(CHRG_TYPE_AUTO);
         hisVO.setRsvChrgMthdGbcd(RSV_GBCD_NA);
         hisVO.setRsvChrgPrdGbcd(RSV_GBCD_NA);
-        hisVO.setAcntChrgAmt((Integer) params.get("chargeAmt"));
         hisVO.setRealChrgAmt((Integer) params.get("realChrgAmt"));
         hisVO.setAcntSeq((Integer) params.get("acntSeq"));
         hisVO.setBankGbcd((String) params.get("bankGbcd"));
@@ -383,9 +382,9 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
 
         Map<String, Object> hisParams = new HashMap<>();
         hisParams.put("mcustNo", reqVO.getMcustNo());
+        hisParams.put("tranTypeGbcd", TRAN_TYPE_CHRG_CANCEL);
         hisParams.put("paymentKey", reqVO.getPaymentKey());
         hisParams.put("orderId", originalHis.getOrderId());
-        hisParams.put("chargeAmt", originalHis.getAcntChrgAmt());
         hisParams.put("realChrgAmt", 0);
 
         hisParams.put("acntSeq", originalHis.getAcntSeq());
@@ -403,7 +402,9 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
             throw e;
         }
 
-        hisParams.put("procRstGbcd", PROC_RST_CANCEL);
+        // 취소 성공 건은 취소된 금액(원본 실충전금액)을 REAL_CHRG_AMT 에 남긴다 (충전/취소 구분은 TRAN_TYPE_GBCD=20)
+        hisParams.put("realChrgAmt", originalHis.getRealChrgAmt() == null ? 0 : originalHis.getRealChrgAmt());
+        hisParams.put("procRstGbcd", PROC_RST_SUCCESS);
         insertAutoChrgHis(hisParams);
 
         PEAAutoChargeResVO resVO = new PEAAutoChargeResVO();
@@ -500,19 +501,20 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
     }
 
     /**
-     * 화면 표시용 "충전 일정" 문구 조합. 예: "매월 말일 오전 00시", "매주 월요일 오전 00시", "매월 15일 오전 00시".
+     * 화면 표시용 "충전 일정" 문구 조합. 예: "매주 월요일 오전 00시", "매월 15일 오전 00시".
+     * 매주는 요일(RSV_CHRG_DLU_GBCD), 매월은 충전일(RSV_CHRG_DLU)을 쓴다 (2026-10-07 규칙).
      * "오전 00시"는 예약충전 공통 고정 실행시각(사용가이드 안내문구 기준)이라 DB값이 아니라 상수로 붙인다.
      */
     private String buildRsvChrgScheduleNm(PEARsvChrgReqDtlVO rsvChrg) {
         String pridNm = rsvChrg.getRsvChrgPridNm() != null ? rsvChrg.getRsvChrgPridNm() : "";
         String dluPart;
-        if (RSV_CHRG_DLU_DIRECT.equals(rsvChrg.getRsvChrgDluGbcd())) {
-            dluPart = rsvChrg.getRsvChrgDlu() + "일";
+        if (RSV_CHRG_PRID_MONTHLY.equals(rsvChrg.getRsvChrgPridGbcd())) {
+            dluPart = hasText(rsvChrg.getRsvChrgDlu()) ? rsvChrg.getRsvChrgDlu() + "일" : "";
         } else {
-            // 01~07(요일) / 08(말일)은 CM_CD_MST.CD_NM(뒤에 "요일"/"말일" 그대로 표시)을 그대로 사용
+            // 01~07(요일)은 CM_CD_MST.CD_NM이 "월"/"화"처럼 요일 한 글자만 있어서 "요일"을 붙인다.
             dluPart = rsvChrg.getRsvChrgDluGbcdNm() != null ? rsvChrg.getRsvChrgDluGbcdNm() : "";
-            if (!RSV_CHRG_DLU_LAST_DAY.equals(rsvChrg.getRsvChrgDluGbcd()) && !dluPart.isEmpty()) {
-                dluPart = dluPart + "요일"; // CD_NM이 "월"/"화"처럼 요일 한 글자만 있는 경우 보완
+            if (!dluPart.isEmpty()) {
+                dluPart = dluPart + "요일";
             }
         }
         return (pridNm + " " + dluPart + " 오전 00시").trim();
@@ -526,14 +528,14 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
      */
     LocalDate calculateNextChrgDate(PEARsvChrgReqDtlVO rsvChrg, LocalDate today) {
         String pridGbcd = rsvChrg.getRsvChrgPridGbcd();
-        String dluGbcd = rsvChrg.getRsvChrgDluGbcd();
-        if (pridGbcd == null || dluGbcd == null) {
+        if (pridGbcd == null) {
             return null;
         }
 
         if (RSV_CHRG_PRID_WEEKLY.equals(pridGbcd)) {
-            // "매주"인데 dluGbcd가 요일코드(01~07)가 아니면(예: 08=말일, 09=직접입력이 잘못 들어온 경우)
+            // "매주"인데 dluGbcd가 요일코드(01~07)가 아니면(예: 08, 09가 잘못 들어온 경우)
             // DayOfWeek.of()가 DateTimeException을 던져서 조회 전체가 죽으므로, 요일코드일 때만 진입.
+            String dluGbcd = rsvChrg.getRsvChrgDluGbcd();
             Integer isoDayOfWeek = parseWeekdayGbcd(dluGbcd);
             if (isoDayOfWeek == null) {
                 logger.warn("매주 주기인데 요일코드가 아닌 dluGbcd - mcustNo: {}, reqSeq: {}, dluGbcd: {}",
@@ -545,26 +547,22 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         }
 
         if (RSV_CHRG_PRID_MONTHLY.equals(pridGbcd)) {
-            if (RSV_CHRG_DLU_LAST_DAY.equals(dluGbcd)) {
-                LocalDate thisMonthLastDay = YearMonth.from(today).atEndOfMonth();
-                return thisMonthLastDay.isAfter(today) ? thisMonthLastDay : YearMonth.from(today).plusMonths(1).atEndOfMonth();
+            // 매월은 충전일(RSV_CHRG_DLU, 1~31)만 쓴다. 일구분(DLU_GBCD)은 안 쓰는 값 (2026-10-07 규칙).
+            // 그 달에 없는 날(예: 31일인데 4월)은 그 달 말일로 당겨서 계산 - 배치 selectRsvChrgTargetBySchedule 과 같은 규칙.
+            Integer targetDay = parseChargeDay(rsvChrg.getRsvChrgDlu());
+            if (targetDay == null || targetDay < 1 || targetDay > 31) {
+                logger.warn("매월 주기인데 rsvChrgDlu 값이 1~31이 아님 - mcustNo: {}, reqSeq: {}, rsvChrgDlu: {}",
+                        rsvChrg.getMcustNo(), rsvChrg.getReqSeq(), rsvChrg.getRsvChrgDlu());
+                return null;
             }
-            if (RSV_CHRG_DLU_DIRECT.equals(dluGbcd)) {
-                Integer targetDay = parseChargeDay(rsvChrg.getRsvChrgDlu());
-                if (targetDay == null) {
-                    logger.warn("직접입력인데 rsvChrgDlu 값이 올바르지 않음 - mcustNo: {}, reqSeq: {}, rsvChrgDlu: {}",
-                            rsvChrg.getMcustNo(), rsvChrg.getReqSeq(), rsvChrg.getRsvChrgDlu());
-                    return null;
-                }
-                LocalDate thisMonthTarget = clampToMonth(YearMonth.from(today), targetDay);
-                if (thisMonthTarget.isAfter(today)) {
-                    return thisMonthTarget;
-                }
-                return clampToMonth(YearMonth.from(today).plusMonths(1), targetDay);
+            LocalDate thisMonthTarget = clampToMonth(YearMonth.from(today), targetDay);
+            if (thisMonthTarget.isAfter(today)) {
+                return thisMonthTarget;
             }
+            return clampToMonth(YearMonth.from(today).plusMonths(1), targetDay);
         }
 
-        return null; // TODO 미확인: 위 조합 외의 케이스(예: 매월 + 요일코드)는 실제 사용 여부 확인 필요
+        return null;
     }
 
     /**
@@ -601,8 +599,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
 
     /**
      * 대상 일자가 그 달의 마지막 날보다 크면 그 달의 마지막 날로 당겨준다.
-     * validateRsvChrgDlu()에서 직접입력을 1~28로 이미 막아두므로 정상 등록 데이터에선 사실상 안 탈 방어 로직이고,
-     * 검증 추가 이전에 등록된 레거시 데이터(29~30)가 있을 경우를 대비해 남겨둔다.
+     * 예) 31일 → 2월 평년 28일 / 윤년 29일, 4월 30일.
      */
     private LocalDate clampToMonth(YearMonth yearMonth, int day) {
         int clampedDay = Math.min(day, yearMonth.lengthOfMonth());
@@ -610,26 +607,62 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
     }
 
     /**
-     * 예약충전일구분코드=09(직접입력)일 때 1~28만 허용한다.
-     * 29일 이후는 매월 길이가 달라서(2월 등) 애매해지는데, 이 시스템엔 이미 "말일"(08)이라는
-     * 명확한 전용 옵션이 있으므로 직접입력에서 굳이 29~31을 허용해 혼란을 만들 필요가 없다.
+     * 예약충전 등록/수정 요청값 검증. 규칙에 안 맞으면 예외를 던진다 (2026-10-07).
+     * 잘못된 값이 조용히 저장되면 배치에서 대상이 안 돼 "예약은 됐는데 결제가 안 되는" 상태가 되므로
+     * 등록 시점에 호출하는 쪽에서 바로 알 수 있게 막는다. 중복 체크(selectRsvChrgDupCnt) 전에 호출한다.
+     *
+     * - 공통   : 충전방법 01(금액부족)/02(지정일)만, 충전금액(rsvChrgAmt) 0보다 커야 함
+     * - 금액부족: 예약기준금액(rsvBsicAmt) 0보다 커야 함. 주기/요일/충전일은 쓰지 않으므로 입력 불가
+     * - 지정일 : 주기 01(매주)/02(매월)만
+     *     매주 → 요일(rsvChrgDluGbcd) 01~07 필수, 충전일(rsvChrgDlu) 입력 불가
+     *     매월 → 충전일(rsvChrgDlu) 1~31 필수, 요일(rsvChrgDluGbcd) 입력 불가
+     *            (그 달에 없는 날은 배치에서 말일로 당겨 실행. 08 말일/09 직접입력 코드는 폐지)
      */
-    private void validateRsvChrgDlu(String rsvChrgDluGbcd, String rsvChrgDlu) {
-        if (!RSV_CHRG_DLU_DIRECT.equals(rsvChrgDluGbcd)) {
+    void validateRsvChrgReq(PEAAutoChargeReq.RsvChrgSet reqVO) { // 테스트에서 직접 호출하려고 package-private
+        String mthdGbcd = reqVO.getRsvChrgMthdGbcd();
+        String pridGbcd = reqVO.getRsvChrgPridGbcd();
+        String dluGbcd = reqVO.getRsvChrgDluGbcd();
+        String dlu = reqVO.getRsvChrgDlu();
+
+        if (!RSV_CHRG_MTHD_BAL.equals(mthdGbcd) && !RSV_CHRG_MTHD_SCHD.equals(mthdGbcd)) {
+            throw new IllegalStateException("예약충전방법(rsvChrgMthdGbcd)은 01(금액부족) 또는 02(지정일)만 가능합니다.");
+        }
+        if (reqVO.getRsvChrgAmt() == null || reqVO.getRsvChrgAmt() <= 0) {
+            throw new IllegalStateException("충전금액(rsvChrgAmt)은 0보다 커야 합니다.");
+        }
+
+        if (RSV_CHRG_MTHD_BAL.equals(mthdGbcd)) {
+            if (reqVO.getRsvBsicAmt() == null || reqVO.getRsvBsicAmt() <= 0) {
+                throw new IllegalStateException("금액부족 예약충전은 예약기준금액(rsvBsicAmt)을 0보다 크게 입력해야 합니다.");
+            }
+            if (hasText(pridGbcd) || hasText(dluGbcd) || hasText(dlu)) {
+                throw new IllegalStateException("금액부족 예약충전은 주기/요일/충전일(rsvChrgPridGbcd/rsvChrgDluGbcd/rsvChrgDlu)을 입력할 수 없습니다.");
+            }
             return;
         }
-        if (rsvChrgDlu == null || rsvChrgDlu.isEmpty()) {
-            throw new IllegalStateException("직접입력을 선택한 경우 예약충전일을 입력해야 합니다.");
+
+        if (RSV_CHRG_PRID_WEEKLY.equals(pridGbcd)) {
+            if (hasText(dlu)) {
+                throw new IllegalStateException("매주 예약충전은 예약충전일(rsvChrgDlu)을 입력할 수 없습니다. 요일(rsvChrgDluGbcd)만 입력해주세요.");
+            }
+            if (dluGbcd == null || !dluGbcd.matches("0[1-7]")) {
+                throw new IllegalStateException("매주 예약충전은 요일(rsvChrgDluGbcd)을 01(일)~07(토)로 입력해야 합니다.");
+            }
+        } else if (RSV_CHRG_PRID_MONTHLY.equals(pridGbcd)) {
+            if (hasText(dluGbcd)) {
+                throw new IllegalStateException("매월 예약충전은 예약충전일구분(rsvChrgDluGbcd)을 입력할 수 없습니다. 예약충전일(rsvChrgDlu)만 입력해주세요.");
+            }
+            Integer day = parseChargeDay(dlu);
+            if (day == null || day < 1 || day > 31) {
+                throw new IllegalStateException("매월 예약충전은 예약충전일(rsvChrgDlu)을 1~31 사이 숫자로 입력해야 합니다.");
+            }
+        } else {
+            throw new IllegalStateException("지정일 예약충전은 주기(rsvChrgPridGbcd)를 01(매주) 또는 02(매월)로 입력해야 합니다.");
         }
-        int day;
-        try {
-            day = Integer.parseInt(rsvChrgDlu);
-        } catch (NumberFormatException e) {
-            throw new IllegalStateException("예약충전일은 숫자로 입력해야 합니다.");
-        }
-        if (day < 1 || day > 28) {
-            throw new IllegalStateException("예약충전일은 1~28일만 지정할 수 있습니다. 29일 이후로 매월 충전하려면 '말일'을 선택해주세요.");
-        }
+    }
+
+    private static boolean hasText(String value) {
+        return value != null && !value.trim().isEmpty();
     }
 
     /**
@@ -667,7 +700,11 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         if (reqVO.getPty2AcntSeq() != null) {
             validateAcntRegistered(reqVO.getMcustNo(), reqVO.getPty2AcntSeq());
         }
-        validateRsvChrgDlu(reqVO.getRsvChrgDluGbcd(), reqVO.getRsvChrgDlu());
+        validateRsvChrgReq(reqVO);
+        if (RSV_CHRG_MTHD_SCHD.equals(reqVO.getRsvChrgMthdGbcd()) && RSV_CHRG_PRID_MONTHLY.equals(reqVO.getRsvChrgPridGbcd())) {
+            // '05', '+5' 같은 표기 차이로 중복 비교(문자열 =)가 빗나가지 않게 저장 전에 '5' 형태로 통일
+            reqVO.setRsvChrgDlu(String.valueOf(parseChargeDay(reqVO.getRsvChrgDlu())));
+        }
         validateRsvChrgDup(reqVO, reqVO.getReqSeq());
 
         PEARsvChrgReqDtlVO rsvVO = new PEARsvChrgReqDtlVO();
@@ -682,7 +719,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
 
         rsvVO.setRsvBsicAmtGbcd(reqVO.getRsvBsicAmtGbcd());
         rsvVO.setRsvBsicAmt(reqVO.getRsvBsicAmt());
-        rsvVO.setAcntChrgAmt(reqVO.getAcntChrgAmt());
+        rsvVO.setRsvChrgAmt(reqVO.getRsvChrgAmt());
         // 임시 확인 TODO 세션 로그인 정보(등록자ID)로 교체 필요. 현재는 임시값.
         rsvVO.setChgpId(reqVO.getMcustNo());
         rsvVO.setChgpIp(request.getRemoteAddr());
@@ -898,7 +935,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
             throw new IllegalStateException("등록된 계좌 또는 빌링키가 존재하지 않습니다.");
         }
 
-        List<PEAAutoChargeVO> acntList = peaAutoChargeDAO.selectBillingKey(mcustNo);
+        List<PEAAutoChargeVO> acntList = peaAutoChargeDAO.selectBillingKey(mcustNo, null);
         if (acntList == null || acntList.isEmpty()) {
             logger.warn("등록된 계좌/빌링키 없음 - mcustNo: {}", mcustNo);
             throw new IllegalStateException("등록된 계좌 또는 빌링키가 존재하지 않습니다.");
@@ -912,7 +949,8 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
      * 토스 빌링키 자동결제 요청.
      * 참조: https://docs.tosspayments.com/guides/v2/billing/integration-api
      */
-    private JSONObject requestTossBillingPayment(PEAAutoChargeVO billingInfo, PEAAutoChargeReq.Charge reqVO, int chargeAmt)
+    private JSONObject requestTossBillingPayment(PEAAutoChargeVO billingInfo, PEAAutoChargeReq.Charge reqVO, int chargeAmt,
+                                                  String customerEmail, String customerName)
             throws Exception {
         String billKey = billingInfo.getBillKey();
         String customerKey = billingInfo.getCustKey();
@@ -937,8 +975,8 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         requestBody.put("orderName", reqVO.getOrderName() == null || reqVO.getOrderName().isEmpty()
                 ? "자동충전"
                 : reqVO.getOrderName());
-        requestBody.put("customerEmail", reqVO.getCustomerEmail());
-        requestBody.put("customerName", reqVO.getCustomerName());
+        requestBody.put("customerEmail", customerEmail);
+        requestBody.put("customerName", customerName);
 
         String encodedBillKey = URLEncoder.encode(billKey, StandardCharsets.UTF_8);
         JSONObject responseBody = postJson(

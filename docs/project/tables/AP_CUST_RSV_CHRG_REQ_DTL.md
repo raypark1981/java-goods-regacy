@@ -18,10 +18,10 @@
 | 5 | | RSV_CHRG_MTHD_GBCD | 예약충전방법구분코드 | VARCHAR2(2) | N | |
 | 6 | | RSV_CHRG_PRID_GBCD | 예약충전주기구분코드 | VARCHAR2(2) | Y | 01=매주, 02=매월 (`공통코드.md` 참조, 2026-09 실데이터로 정정됨) |
 | 7 | | RSV_CHRG_DLU_GBCD | 예약충전일구분코드 | VARCHAR2(2) | Y | `CM_CD_MST`(CSF_CD='RSV_CHRG_DLU_GBCD') 참조: 01=일~07=토(요일, 일요일부터 시작), 08=말일, 09=직접입력 |
-| 8 | | RSV_CHRG_DLU | 예약충전일 | VARCHAR2(2) | Y | RSV_CHRG_DLU_GBCD='09'(직접입력)일 때만 유효 (1~28만 허용. 29일 이후는 '말일'(08) 사용) |
+| 8 | | RSV_CHRG_DLU | 예약충전일 | VARCHAR2(2) | Y | 매월(`RSV_CHRG_PRID_GBCD='02'`) 전용, 1~31 (2026-10-07 규칙. 그 달에 없는 날은 말일에 실행). 매주는 비워야 함. 매월은 여러 건 등록 가능하고 같은 날짜끼리만 중복 (2026-10-08). `RSV_CHRG_DLU_GBCD` 08(말일)/09(직접입력)은 폐지 |
 | 9 | | RSV_BSIC_AMT_GBCD | 예약기준금액구분코드 | VARCHAR2(2) | Y | |
 | 10 | | RSV_BSIC_AMT | 예약기준금액 | NUMBER | N | |
-| 11 | | ACNT_CHRG_AMT | 계좌충전금액 | NUMBER | N | |
+| 11 | | RSV_CHRG_AMT | 예약충전금액 | NUMBER | N | 배치가 결제할 고정 금액. 2026-10-08 로컬 DB/코드를 실제 컬럼명(`ACNT_CHRG_AMT` 아님)에 맞춰 변경 |
 | 12 | | DEL_YN | 삭제여부 | VARCHAR2(1) | Y | Y/N |
 | 13 | | DEL_DTM | 삭제일시 | VARCHAR2(14) | Y | yyyyMMddHHmmss |
 | 14 | | RGST_ID | 등록자ID | VARCHAR2(100) | N | |
@@ -47,7 +47,7 @@ CREATE TABLE AP_CUST_RSV_CHRG_REQ_DTL (
     RSV_CHRG_DLU        VARCHAR2(2)   NULL,      -- 예약충전일
     RSV_BSIC_AMT_GBCD   VARCHAR2(2)   NULL,      -- 예약기준금액구분코드
     RSV_BSIC_AMT        NUMBER        NOT NULL,  -- 예약기준금액
-    ACNT_CHRG_AMT       NUMBER        NOT NULL,  -- 계좌충전금액
+    RSV_CHRG_AMT        NUMBER        NOT NULL,  -- 예약충전금액
     DEL_YN              VARCHAR2(1)   NULL,      -- 삭제여부 (Y/N)
     DEL_DTM             VARCHAR2(14)  NULL,      -- 삭제일시 (yyyyMMddHHmmss)
     RGST_ID             VARCHAR2(100) NOT NULL,  -- 등록자ID
@@ -70,7 +70,7 @@ COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.RSV_CHRG_DLU_GBCD   IS '예약충전�
 COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.RSV_CHRG_DLU        IS '예약충전일';
 COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.RSV_BSIC_AMT_GBCD   IS '예약기준금액구분코드';
 COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.RSV_BSIC_AMT        IS '예약기준금액';
-COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.ACNT_CHRG_AMT       IS '계좌충전금액';
+COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.RSV_CHRG_AMT        IS '예약충전금액';
 COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.DEL_YN              IS '삭제여부';
 COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.DEL_DTM             IS '삭제일시';
 COMMENT ON COLUMN AP_CUST_RSV_CHRG_REQ_DTL.RGST_ID             IS '등록자ID';

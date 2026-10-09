@@ -1,5 +1,6 @@
 package hmmbl.pe.pea.service.dao;
 
+import hmmbl.pe.pea.vo.CustInfoVO;
 import hmmbl.pe.pea.vo.PEAOtcCreHisVO;
 import org.apache.ibatis.annotations.Mapper;
 
@@ -20,6 +21,9 @@ public interface PEAOtcDAO {
     /** OTC 사용(검증 성공) 처리. USE_YN='Y' 등 갱신. 실제 갱신된 row 수를 반환한다. */
     int updateOtcUsed(PEAOtcCreHisVO otcVO);
 
-    /** CU_CUST_INF에 존재하는 고객인지 확인. 존재하면 1, 없으면 null. */
-    Integer selectCustExists(String mcustNo);
+    /**
+     * CU_CUST_INF 고객 표시정보(이름/이메일) 조회. 존재하지 않으면 null.
+     * 존재여부 확인(validateCustExists)과 자동충전 토스 결제요청용 고객명/이메일 조회에 공용으로 쓴다.
+     */
+    CustInfoVO selectCustInfo(String mcustNo);
 }
