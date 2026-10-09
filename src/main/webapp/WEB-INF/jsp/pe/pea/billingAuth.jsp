@@ -11,8 +11,14 @@
 <button id="billingAuthBtn">계좌 등록하기 (빌링 인증)</button>
 
 <script>
-    // MID: bill_q_hcash4 (이제석선임 공유, 2026-09-18) - 계좌이체(TRANSFER) 빌링 인증용 테스트 clientKey
+    
     var clientKey = "test_ck_0RnYX2w532EAEjKnKGDK8NeyqApQ";
+    // var clientKey = "test_ck_0RnYX2w532EAEjKnKGDK8NeyqApQ";
+    // TOSS_SECRET_KEY=test_sk_Poxy1XQL8RJMRoaKLY5K87nO5WmI
+    // test_sk_Poxy1XQL8RJMRoaKLY5K87nO5Wml?
+
+    // var clientKey = "test_ck_oEjb0gm23PwN09yJm7Rg8pGwBJn5"; // 이전에 정상 동작 확인했던 clientKey
+    // TOSS_SECRET_KEY=test_sk_eqRGgYO1r5jywQJZqn518QnN2Eya  // 이전에 정상 동작 확인했던 secretKey (테스트키, 서버 호출용 - 여기서 안 씀)
     var customerKey = "customer_" + Date.now();
 
     var tossPayments = TossPayments(clientKey);
