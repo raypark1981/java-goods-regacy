@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+    "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<mapper namespace="hmmbl.openapi.ordersheet.service.dao.OrderSheetOpenApiDAO">
+
+    <select id="selectCustExists" parameterType="String" resultType="Integer">
+        /* OrderSheetOpenApiDAO.selectCustExists */
+        SELECT 1
+        FROM CU_CUST_INF
+        WHERE MCUST_NO = #{mcustNo}
+        FETCH FIRST 1 ROWS ONLY
+    </select>
+
+    <select id="selectAvlbPnt" parameterType="String" resultType="Integer">
+        /* OrderSheetOpenApiDAO.selectAvlbPnt */
+        SELECT AVLB_PNT
+        FROM AP_CUST_PNT_INF
+        WHERE MCUST_NO = #{mcustNo}
+    </select>
+
+    <select id="selectAutoChrg" parameterType="String" resultType="hmmbl.openapi.ordersheet.vo.OrderSheetAutoChrgVO">
+        /* OrderSheetOpenApiDAO.selectAutoChrg */
+        SELECT
+            d.AUTO_CHRG_YN  AS autoChrgYn
+          , a1.BANK_ACNT_NM AS bankAcntNm
+          , a1.ACNT_NO      AS acntNo
+        FROM
+            AP_CUST_AUTO_CHRG_REQ_DTL d
+        LEFT JOIN
+            AP_CUST_CHRG_ACNT_MNG a1
+            ON a1.MCUST_NO = d.MCUST_NO AND a1.ACNT_SEQ = d.PTY1_ACNT_SEQ
+        WHERE
+            d.MCUST_NO = #{mcustNo}
+    </select>
+
+</mapper>
