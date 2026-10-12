@@ -612,7 +612,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
      * 등록 시점에 호출하는 쪽에서 바로 알 수 있게 막는다. 중복 체크(selectRsvChrgDupCnt) 전에 호출한다.
      *
      * - 공통   : 충전방법 01(금액부족)/02(지정일)만, 충전금액(rsvChrgAmt) 0보다 커야 함
-     * - 금액부족: 예약기준금액(rsvBsicAmt) 0보다 커야 함. 주기/요일/충전일은 쓰지 않으므로 입력 불가
+     * - 금액부족: 예약기준금액구분(rsvBsicAmtGbcd) 필수 + 예약기준금액(rsvBsicAmt) 0보다 커야 함. 주기/요일/충전일은 쓰지 않으므로 입력 불가
      * - 지정일 : 주기 01(매주)/02(매월)만
      *     매주 → 요일(rsvChrgDluGbcd) 01~07 필수, 충전일(rsvChrgDlu) 입력 불가
      *     매월 → 충전일(rsvChrgDlu) 1~31 필수, 요일(rsvChrgDluGbcd) 입력 불가
@@ -632,6 +632,9 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         }
 
         if (RSV_CHRG_MTHD_BAL.equals(mthdGbcd)) {
+            if (!hasText(reqVO.getRsvBsicAmtGbcd())) {
+                throw new IllegalStateException("금액부족 예약충전은 예약기준금액구분(rsvBsicAmtGbcd)을 입력해야 합니다.");
+            }
             if (reqVO.getRsvBsicAmt() == null || reqVO.getRsvBsicAmt() <= 0) {
                 throw new IllegalStateException("금액부족 예약충전은 예약기준금액(rsvBsicAmt)을 0보다 크게 입력해야 합니다.");
             }
@@ -666,8 +669,8 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
     }
 
     /**
-     * 동일 스케줄(충전방법+주기+일구분+충전일)이 이미 등록돼있는지 확인한다. 있으면 예외를 던진다.
-     * 계좌/금액은 판정 기준에서 뺐다 - "언제 실행되는지"가 같으면 계좌·금액이 달라도 중복이라서.
+     * 동일 스케줄이 이미 등록돼있는지 확인한다. 있으면 예외를 던진다 (매주=요일, 매월=충전일, 금액부족=기준금액구분이 같을 때).
+     * 계좌/충전금액은 판정 기준에서 뺐다 - "언제 실행되는지"가 같으면 계좌·충전금액이 달라도 중복이라서.
      *
      * @param reqSeq 수정(UPDATE) 모드일 때만 값이 있음 - 자기 자신은 중복 대상에서 제외해야 하므로 넘긴다.
      */
@@ -678,6 +681,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         dupCheckVO.setRsvChrgPridGbcd(reqVO.getRsvChrgPridGbcd());
         dupCheckVO.setRsvChrgDluGbcd(reqVO.getRsvChrgDluGbcd());
         dupCheckVO.setRsvChrgDlu(reqVO.getRsvChrgDlu());
+        dupCheckVO.setRsvBsicAmtGbcd(reqVO.getRsvBsicAmtGbcd());
         dupCheckVO.setReqSeq(reqSeq);
 
         int dupCnt = peaAutoChargeDAO.selectRsvChrgDupCnt(dupCheckVO);

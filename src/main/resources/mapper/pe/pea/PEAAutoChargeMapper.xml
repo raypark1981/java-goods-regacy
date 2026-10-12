@@ -387,7 +387,7 @@
     </insert>
 
     <!--
-        동일 스케줄 중복 등록 여부 확인 (매주=충전방법+주기+요일 / 매월=충전방법+주기+충전일 / 금액부족=충전방법).
+        동일 스케줄 중복 등록 여부 확인 (매주=충전방법+주기+요일 / 매월=충전방법+주기+충전일 / 금액부족=충전방법+기준금액구분).
         - DEL_YN 걸린(삭제된) 건은 제외 - 예전에 지운 스케줄 재등록까지 막으면 안 됨.
         - 비교 컬럼은 전부 NVL로 null-safe 비교 - 금액부족은 주기/요일이 양쪽 다 NULL이라
           그냥 '=' 비교하면 NULL=NULL이 UNKNOWN(거짓 취급)이 되어 중복이 하나도 안 잡히는 버그가 생김.
@@ -397,8 +397,12 @@
         - 2026-10-08: 매월(RSV_CHRG_PRID_GBCD='02')은 여러 건 허용 - 충전일(RSV_CHRG_DLU)이 같을 때만 중복.
           (2월에 28일·30일 두 건이 둘 다 28일에 도는 것은 정상. 날짜가 다르면 별개 예약으로 본다.)
           매월은 일구분(RSV_CHRG_DLU_GBCD)을 안 쓰므로(저장 전 validateRsvChrgReq 가 입력 금지) 비교 대상이 아님.
-        - 매주(01)와 금액부족(PRID 없음)은 일구분(요일)만 비교 → 요일이 다르면 매주 여러 건 가능.
+        - 매주(01)는 일구분(요일)만 비교 → 요일이 다르면 매주 여러 건 가능.
           충전일(RSV_CHRG_DLU)은 매주엔 안 쓰는 값이라 비교 안 함 (validateRsvChrgReq 가 입력 금지).
+        - 2026-10-12: 금액부족(MTHD='01')은 주기/요일/충전일을 안 쓰므로(입력 금지) 이전엔 고객당 1건으로 걸렸음.
+          기준금액구분(RSV_BSIC_AMT_GBCD 프리셋 01=1만원, 02=3만원 ...)이 다르면 여러 건 허용 - 같은 구분일 때만 중복.
+          금액(RSV_BSIC_AMT)은 공통코드에서 구분코드로 확인해 넣는 값이라 구분코드로 비교한다.
+          (구분코드가 NULL이면 서로 다른 금액이 같은 건으로 잡히므로 validateRsvChrgReq 가 금액부족엔 구분코드를 필수로 막음)
         - 충전일은 저장 전에 정수 문자열('5', '05' → '5')로 정규화돼 들어오므로 문자열 그대로 비교한다.
     -->
     <select id="selectRsvChrgDupCnt" parameterType="hmmbl.pe.pea.vo.PEARsvChrgReqDtlVO" resultType="int">
@@ -410,6 +414,9 @@
           AND NVL(RSV_CHRG_MTHD_GBCD, '-') = NVL(#{rsvChrgMthdGbcd, jdbcType=VARCHAR}, '-')
           AND NVL(RSV_CHRG_PRID_GBCD, '-') = NVL(#{rsvChrgPridGbcd, jdbcType=VARCHAR}, '-')
         <choose>
+          <when test="rsvChrgMthdGbcd == '01'">
+            AND NVL(RSV_BSIC_AMT_GBCD, '-') = NVL(#{rsvBsicAmtGbcd,  jdbcType=VARCHAR}, '-')
+          </when>
           <when test="rsvChrgPridGbcd == '02'">
             AND NVL(RSV_CHRG_DLU,      '-') = NVL(#{rsvChrgDlu,      jdbcType=VARCHAR}, '-')
           </when>

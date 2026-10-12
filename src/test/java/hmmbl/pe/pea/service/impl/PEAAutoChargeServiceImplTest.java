@@ -225,6 +225,7 @@ public class PEAAutoChargeServiceImplTest {
         req.setRsvChrgPridGbcd(prid);
         req.setRsvChrgDluGbcd(dluGbcd);
         req.setRsvChrgDlu(dlu);
+        req.setRsvBsicAmtGbcd("01");
         req.setRsvBsicAmt(10000);
         req.setRsvChrgAmt(30000);
         return req;
@@ -253,6 +254,12 @@ public class PEAAutoChargeServiceImplTest {
         PEAAutoChargeReq.RsvChrgSet noBsicAmt = rsvReq("01", null, null, null);
         noBsicAmt.setRsvBsicAmt(null);
         assertThrows(IllegalStateException.class, () -> service.validateRsvChrgReq(noBsicAmt));
+
+        // 중복 비교가 기준금액구분(RSV_BSIC_AMT_GBCD)으로 이뤄지므로 금액부족엔 구분코드 필수
+        PEAAutoChargeReq.RsvChrgSet noGbcd = rsvReq("01", null, null, null);
+        noGbcd.setRsvBsicAmtGbcd("");
+        assertThrows(IllegalStateException.class, () -> service.validateRsvChrgReq(noGbcd));
+
         assertThrows(IllegalStateException.class, () -> service.validateRsvChrgReq(rsvReq("01", "01", "03", null)));
     }
 
