@@ -18,6 +18,19 @@ public interface PEAAutoChargeService {
     /** 자동충전 결제 요청. 빌링키 조회 → 금액 산정 → 토스 결제 → NICE 포인트 충전 순으로 처리한다. */
     PEAAutoChargeResVO requestAutoCharge(PEAAutoChargeReq.Charge reqVO) throws Exception;
 
+    /**
+     * POS 승인 서버(C)용 충전 대상 조회. C 가 DB(AP_AUTO_CHRG_REQN_HIS)에 저장한 난수 결제KEY로
+     * 충전금액/1순위 계좌를 조회해 requestAutoCharge 요청 VO(Charge)를 채워 돌려준다.
+     * 컨트롤러가 이 결과를 그대로 requestAutoCharge 에 넘긴다.
+     */
+    PEAAutoChargeReq.Charge selectAutoChrgTargetInfo(PEAAutoChargeReq.ChargeRanNum reqVO) throws Exception;
+
+    /**
+     * POS 승인 서버(C)용 자동충전 결제 (서비스 일원화 버전). 난수 결제KEY 로 충전 대상을 조회(selectAutoChrgTargetInfo)해
+     * Charge 를 채운 뒤 requestAutoCharge 까지 서비스 안에서 이어서 처리한다. 컨트롤러는 이 메서드 한 번만 호출하면 된다.
+     */
+    PEAAutoChargeResVO requestAutoChargeWithRandomNum(PEAAutoChargeReq.ChargeRanNum reqVO) throws Exception;
+
     /** 자동충전 결제 취소 요청. NICE 포인트 충전 실패 시 토스 결제를 취소한다. */
     PEAAutoChargeResVO cancelAutoCharge(PEAAutoChargeReq.Cancel reqVO) throws Exception;
 

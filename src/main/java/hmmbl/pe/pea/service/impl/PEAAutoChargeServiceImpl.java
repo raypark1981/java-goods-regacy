@@ -56,6 +56,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
     private static final String PAYMENT_PATH         = "/v1/payments/";
 
     private static final String TOSS_SECRET_KEY_ENV = "TOSS_SECRET_KEY";
+    private static final String POS_ORDER_ID_PREFIX = "POS_"; // autoChargePos 의 토스 orderId = POS_ + 결제KEY
     //TOSS_SECRET_KEY=test_sk_eqRGgYO1r5jywQJZqn518QnN2Eya
 //    TOSS_SECRET_KEY=test_sk_DpexMgkW36oknkdeNL6BVGbR5ozO
 
@@ -212,12 +213,13 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
     public PEAAutoChargeResVO requestAutoCharge(PEAAutoChargeReq.Charge reqVO) throws Exception {
         logger.debug("requestAutoCharge start");
 
-        PayMethod payMethod = PayMethod.of(reqVO.getPayMethod());
-        logger.debug("requestAutoCharge payMethod: {}", payMethod);
+        // 결제수단은 항상 자동충전용 빌링(PayMethod.BILL_AUTO)이라 요청으로 받지 않는다.
+        // reqVO 의 mcustNo/customerEmail/customerName 은 호출하는 쪽이 채워서 넘긴다
+        // (회사: 일반 API 는 세션(로그인) 정보, POS 는 selectAutoChrgTargetInfo 가 난수 결제KEY → DB 조회).
 
-        // selectBillingKey는 1순위, 2순위 순으로 정렬해서 내려주므로 첫 번째가 1순위 계좌다.
+        // acntSeq가 있으면 그 계좌 1건, 없으면 1순위/2순위 전체가 1순위 먼저 정렬돼 내려오므로 첫 번째가 1순위 계좌다.
         // 2순위 재시도는 하지 않는다(예약충전 배치 쪽과 동일 방침) - 1순위만 시도.
-        PEAAutoChargeVO billingAcnt = validationBillingKey(reqVO.getMcustNo()).get(0);
+        PEAAutoChargeVO billingAcnt = validationBillingKey(reqVO.getMcustNo(), reqVO.getAcntSeq()).get(0);
 
         // AVLB_PNT(가용포인트)는 한도(50만/200만) - 현재잔액이 이미 반영되어 나오는 값이라
         // 최대충전가능금액으로 그대로 쓰면 된다. 행이 없으면(포인트 이력 없음) 0으로 처리한다.
@@ -227,19 +229,9 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         logger.info("자동충전 금액 산정 완료 - mcustNo: {}, 요청금액: {}, 최대충전가능금액(가용포인트): {}, 충전금액: {}",
                 reqVO.getMcustNo(), reqVO.getChargeAmt(), maxChargeableAmt, chargeAmt);
 
-        // customerEmail/customerName은 요청 파라미터로 받지 않고 CU_CUST_INF에서 직접 조회해서 채운다.
-        // PEAOtcServiceImpl.validateCustExists()와 동일하게, 존재하지 않는 고객이면 여기서 중단한다.
-        CustInfoVO custInfo = peaOtcDAO.selectCustInfo(reqVO.getMcustNo());
-        if (custInfo == null) {
-            logger.warn("존재하지 않는 고객 - mcustNo: {}", reqVO.getMcustNo());
-            throw new IllegalStateException("존재하지 않는 고객입니다.");
-        }
-        String customerEmail = custInfo.getEmailAddr();
-        String customerName = custInfo.getCustNm();
-
         JSONObject tossPayment;
         try {
-            tossPayment = requestTossBillingPayment(billingAcnt, reqVO, chargeAmt, customerEmail, customerName);
+            tossPayment = requestTossBillingPayment(billingAcnt, reqVO, chargeAmt);
         } catch (Exception e) {
             Map<String, Object> failHisParams = new HashMap<>();
             failHisParams.put("mcustNo", reqVO.getMcustNo());
@@ -302,6 +294,55 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         resVO.setMessage("자동충전 결제 요청 완료");
 
         logger.debug("requestAutoCharge end");
+        return resVO;
+    }
+
+    /**
+     * POS 승인 서버(C)용 충전 대상 조회. 흐름: C 가 난수 결제KEY + 충전금액을 AP_AUTO_CHRG_REQN_HIS 에 저장 →
+     * autoChargePos API 호출(mcustNo, stlmKey) → 컨트롤러가 이 메서드로 Charge 를 채움 → requestAutoCharge 호출.
+     * 호출자가 금액을 넘기지 못하게 충전금액은 DB 값만 쓴다. mcustNo 도 난수 결제KEY 로 조회한 값을 쓰고(요청의 mcustNo 는 선택),
+     * 토스 결제 요청용 고객명/이메일은 CU_CUST_INF 에서 조회해 Charge 에 채운다 (없는 고객이면 중단).
+     * 같은 결제KEY 재호출(타임아웃 재시도 등)로 이중 결제되지 않게 토스 orderId 를 결제KEY 로 고정한다
+     * (토스는 이미 승인된 orderId 로 다시 결제하면 거절).
+     */
+    @Override
+    public PEAAutoChargeReq.Charge selectAutoChrgTargetInfo(PEAAutoChargeReq.ChargeRanNum reqVO) throws Exception {
+        logger.debug("selectAutoChrgTargetInfo start");
+
+        if (reqVO == null || !hasText(reqVO.getStlmKey())) {
+            throw new IllegalArgumentException("결제KEY(stlmKey)는 필수입니다.");
+        }
+
+        PEAAutoChargeReq.Charge charge = peaAutoChargeDAO.selectAutoChrgTargetInfo(reqVO);
+        if (charge == null) {
+            logger.warn("자동충전 요청 정보 없음");
+            throw new IllegalStateException("자동충전 요청 정보가 없습니다.");
+        }
+
+        CustInfoVO custInfo = peaOtcDAO.selectCustInfo(charge.getMcustNo());
+        if (custInfo == null) {
+            logger.warn("존재하지 않는 고객 - mcustNo: {}", charge.getMcustNo());
+            throw new IllegalStateException("존재하지 않는 고객입니다.");
+        }
+        charge.setCustomerEmail(custInfo.getEmailAddr());
+        charge.setCustomerName(custInfo.getCustNm());
+        charge.setOrderId(POS_ORDER_ID_PREFIX + reqVO.getStlmKey());
+        logger.info("자동충전(POS) 대상 조회 - mcustNo: {}, 충전요청금액: {}", charge.getMcustNo(), charge.getChargeAmt());
+
+        logger.debug("selectAutoChrgTargetInfo end");
+        return charge;
+    }
+
+    /**
+     * POS 승인 서버(C)용 자동충전 결제 (서비스 일원화 버전).
+     * "결제KEY 조회 → Charge 채우기 → 결제"라는 업무 순서를 서비스가 쥐고, 컨트롤러는 이 메서드 한 번만 호출한다.
+     * (기존 /autoChargePos 는 컨트롤러가 selectAutoChrgTargetInfo → requestAutoCharge 를 이어 붙이는 방식으로 그대로 둠.)
+     */
+    @Override
+    public PEAAutoChargeResVO requestAutoChargeWithRandomNum(PEAAutoChargeReq.ChargeRanNum reqVO) throws Exception {
+        logger.debug("requestAutoChargeWithRandomNum start");
+        PEAAutoChargeResVO resVO = requestAutoCharge(selectAutoChrgTargetInfo(reqVO));
+        logger.debug("requestAutoChargeWithRandomNum end");
         return resVO;
     }
 
@@ -931,15 +972,16 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
 
     /**
      * 등록 계좌(1순위/2순위)의 빌링키 조회 및 검증. 1순위, 2순위 순으로 정렬되어 반환된다.
+     * acntSeq를 주면 그 계좌 1건만 조회한다(1/2순위로 등록된 계좌가 아니면 없는 것으로 본다).
      * 계좌 미등록 또는 빌링키가 없으면 예외를 던진다.
      */
-    private List<PEAAutoChargeVO> validationBillingKey(String mcustNo) {
+    private List<PEAAutoChargeVO> validationBillingKey(String mcustNo, Integer acntSeq) {
         if (mcustNo == null || mcustNo.isEmpty()) {
             logger.warn("빌링키 조회 요청값 없음");
             throw new IllegalStateException("등록된 계좌 또는 빌링키가 존재하지 않습니다.");
         }
 
-        List<PEAAutoChargeVO> acntList = peaAutoChargeDAO.selectBillingKey(mcustNo, null);
+        List<PEAAutoChargeVO> acntList = peaAutoChargeDAO.selectBillingKey(mcustNo, acntSeq);
         if (acntList == null || acntList.isEmpty()) {
             logger.warn("등록된 계좌/빌링키 없음 - mcustNo: {}", mcustNo);
             throw new IllegalStateException("등록된 계좌 또는 빌링키가 존재하지 않습니다.");
@@ -953,8 +995,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
      * 토스 빌링키 자동결제 요청.
      * 참조: https://docs.tosspayments.com/guides/v2/billing/integration-api
      */
-    private JSONObject requestTossBillingPayment(PEAAutoChargeVO billingInfo, PEAAutoChargeReq.Charge reqVO, int chargeAmt,
-                                                  String customerEmail, String customerName)
+    private JSONObject requestTossBillingPayment(PEAAutoChargeVO billingInfo, PEAAutoChargeReq.Charge reqVO, int chargeAmt)
             throws Exception {
         String billKey = billingInfo.getBillKey();
         String customerKey = billingInfo.getCustKey();
@@ -979,8 +1020,8 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         requestBody.put("orderName", reqVO.getOrderName() == null || reqVO.getOrderName().isEmpty()
                 ? "자동충전"
                 : reqVO.getOrderName());
-        requestBody.put("customerEmail", customerEmail);
-        requestBody.put("customerName", customerName);
+        requestBody.put("customerEmail", reqVO.getCustomerEmail());
+        requestBody.put("customerName", reqVO.getCustomerName());
 
         String encodedBillKey = URLEncoder.encode(billKey, StandardCharsets.UTF_8);
         JSONObject responseBody = postJson(

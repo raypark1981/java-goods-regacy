@@ -92,10 +92,31 @@ public class PEAAutoChargeController extends BaseController {
     @RequestMapping(value = "/autoCharge.nhd", method = RequestMethod.POST)
     @ResponseBody
     public ResultData<PEAAutoChargeResVO> requestAutoCharge(@RequestBody PEAAutoChargeReq.Charge reqVO) {
+        // 회사: 세션(로그인 정보)의 mcustNo/이름/이메일로 reqVO 를 채운 뒤 서비스를 호출한다.
+        // 스켈레톤엔 세션이 없어 mcustNo 는 요청값을 쓰고, customerEmail/customerName 은 세션에서 채워진 것으로 가정한다
+        // (@JsonIgnore 라 요청 JSON 으로는 받지 않음).
         try {
+            /* 여기 세션  받는 걸 만들고 , 가정 */
             return ResultData.success(peaAutoChargeService.requestAutoCharge(reqVO));
         } catch (Exception e) {
             logger.error("자동충전 결제 실패 - mcustNo: {}", reqVO.getMcustNo(), e);
+            return ResultData.fail(e.getMessage());
+        }
+    }
+
+    /**
+     * POS 승인 서버(C)용 자동충전 결제. 충전금액은 파라미터가 아니라 난수 결제KEY로 DB 에서 조회한다.
+     * 충전 대상 조회(selectAutoChrgTargetInfo)로 요청 VO(Charge)를 채운 뒤 기존 requestAutoCharge 를 호출한다. 실패 시 FAIL 응답.
+     */
+    @Operation(summary = "자동충전 결제 호출 POS용", description = "C 승인 서버가 저장한 난수 결제KEY로 충전 대상 정보를 조회해 기존 자동충전 결제를 호출한다.")
+    @RequestMapping(value = "/autoChargePos.nhd", method = RequestMethod.POST)
+    @ResponseBody
+    public ResultData<PEAAutoChargeResVO> requestAutoChargeWithRandomNum(@RequestBody PEAAutoChargeReq.ChargeRanNum reqVO) {
+        try {
+            PEAAutoChargeReq.Charge chargeVO = peaAutoChargeService.selectAutoChrgTargetInfo(reqVO);
+            return ResultData.success(peaAutoChargeService.requestAutoCharge(chargeVO));
+        } catch (Exception e) {
+            logger.error("자동충전(POS) 결제 실패 - mcustNo: {}", reqVO == null ? null : reqVO.getMcustNo(), e);
             return ResultData.fail(e.getMessage());
         }
     }

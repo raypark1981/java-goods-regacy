@@ -92,7 +92,7 @@
         /* PEAOtcDAO.selectCustInfo */
         SELECT
             CUST_NM     AS custNm
-          , EMAIL_ADDR  AS emailAddr
+          , EMAIL_ADR   AS emailAddr
         FROM CU_CUST_INF
         WHERE MCUST_NO = #{mcustNo}
         FETCH FIRST 1 ROWS ONLY

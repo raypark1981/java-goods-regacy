@@ -21,7 +21,7 @@
 
     <select id="selectAutoChrg" parameterType="String" resultType="hmmbl.openapi.ordersheet.vo.OrderSheetAutoChrgVO">
         /* OrderSheetOpenApiDAO.selectAutoChrg */
-        SELECT
+        SELECT  
             d.AUTO_CHRG_YN  AS autoChrgYn
           , a1.BANK_ACNT_NM AS bankAcntNm
           , a1.ACNT_NO      AS acntNo

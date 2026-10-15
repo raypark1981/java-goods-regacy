@@ -133,6 +133,30 @@
             CASE a.ACNT_SEQ WHEN d.PTY1_ACNT_SEQ THEN 1 ELSE 2 END
     </select>
 
+    <!--
+        C 승인 서버(POS)가 난수 결제KEY(STLM_KEY)와 충전금액(REAL_CHRG_AMT)을 AP_AUTO_CHRG_REQN_HIS 에 저장하고
+        autoChargePos API 를 호출하면(컨트롤러가 이 쿼리 → requestAutoCharge 순으로 호출), 그 키로 충전 대상 정보를 조회해서 requestAutoCharge 요청 VO(Charge)를 채운다.
+        - 충전금액은 요청 파라미터가 아니라 DB 값만 신뢰한다 (호출자가 금액을 임의로 바꿀 수 없게).
+        - mcustNo 는 난수 결제KEY(STLM_KEY) 로 조회한 값을 쓴다. 요청에 mcustNo 가 같이 오면 그 고객의 키인지도 확인(선택 조건).
+        - 계좌는 여기서 지정하지 않는다(요청 이력 테이블에 계좌순번이 없음). acntSeq 가 비어 있으면
+          requestAutoCharge → selectBillingKey 가 고객의 자동충전 1순위 계좌를 쓴다.
+        - 고객명/이메일은 여기서 안 가져온다 - requestAutoCharge 가 CU_CUST_INF 에서 직접 조회(없으면 중단).
+    -->
+    <select id="selectAutoChrgTargetInfo" parameterType="hmmbl.pe.pea.vo.PEAAutoChargeReq$ChargeRanNum"
+            resultType="hmmbl.pe.pea.vo.PEAAutoChargeReq$Charge">
+        /* PEAAutoChargeDAO.selectAutoChrgTargetInfo */
+        SELECT
+            A.MCUST_NO       AS mcustNo
+          , A.REAL_CHRG_AMT  AS chargeAmt
+        FROM
+            AP_AUTO_CHRG_REQN_HIS A
+        WHERE
+            A.STLM_KEY = #{stlmKey}
+        <if test="mcustNo != null and mcustNo != ''">
+            AND A.MCUST_NO = #{mcustNo}
+        </if>
+    </select>
+
     <select id="selectMaxAcntSeq" parameterType="String" resultType="java.util.Map">
         /* PEAAutoChargeDAO.selectMaxAcntSeq */
         SELECT MAX(ACNT_SEQ) AS ACNT_SEQ

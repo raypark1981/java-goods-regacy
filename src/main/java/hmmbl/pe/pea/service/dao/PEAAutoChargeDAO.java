@@ -1,5 +1,6 @@
 package hmmbl.pe.pea.service.dao;
 
+import hmmbl.pe.pea.vo.PEAAutoChargeReq;
 import hmmbl.pe.pea.vo.PEAAutoChargeVO;
 import hmmbl.pe.pea.vo.PEAAutoChrgReqDtlVO;
 import hmmbl.pe.pea.vo.PEAPntAutoChrgHisVO;
@@ -85,6 +86,12 @@ public interface PEAAutoChargeDAO {
 
     /** mcustNo + paymentKey로 원본 충전 이력 조회. 취소 요청 시 소유권 확인 및 원본 정보(orderId, 충전금액) 재사용에 사용. */
     PEAPntAutoChrgHisVO selectPntAutoChrgHisByPaymentKey(@Param("mcustNo") String mcustNo, @Param("paymentKey") String paymentKey);
+
+    /**
+     * 자동충전 요청(결제KEY) 정보로 requestAutoCharge 요청 VO를 채워 조회. 없으면 null.
+     * C 승인 서버가 AP_AUTO_CHRG_REQN_HIS 에 저장해 둔 고객번호(결제KEY 로 조회)와 충전금액. 계좌는 비워 두며 requestAutoCharge 가 고객의 자동충전 1순위 계좌를 쓴다.
+     */
+    PEAAutoChargeReq.Charge selectAutoChrgTargetInfo(PEAAutoChargeReq.ChargeRanNum reqVO);
 
     /** 고객별 등록된 충전계좌 중 최대 ACNT_SEQ 조회. 등록된 계좌가 없으면 집계값이 NULL이 되어 MyBatis가 맵 자체를 null로 반환한다. */
     Map<String, Object> selectMaxAcntSeq(String mcustNo);

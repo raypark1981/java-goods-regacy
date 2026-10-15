@@ -1,16 +1,24 @@
 package hmmbl.pe.pea.service.impl;
 
+import hmmbl.pe.pea.vo.CustInfoVO;
 import hmmbl.pe.pea.vo.PEAAutoChargeReq;
+import hmmbl.pe.pea.vo.PEAAutoChargeResVO;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import hmmbl.pe.pea.service.dao.PEAOtcDAO;
+import hmmbl.pe.pea.service.dao.PEAAutoChargeDAO;
 import hmmbl.pe.pea.vo.PEARsvChrgReqDtlVO;
 import org.json.simple.JSONObject;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Proxy;
 import java.time.LocalDate;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 public class PEAAutoChargeServiceImplTest {
@@ -284,5 +292,140 @@ public class PEAAutoChargeServiceImplTest {
         assertThrows(IllegalStateException.class, () -> service.validateRsvChrgReq(rsvReq("02", "02", null, "ab")));
         assertThrows(IllegalStateException.class, () -> service.validateRsvChrgReq(rsvReq("02", "02", null, "0")));
         assertThrows(IllegalStateException.class, () -> service.validateRsvChrgReq(rsvReq("02", "02", null, "32")));
+    }
+
+    // ===== selectAutoChrgTargetInfo (POS: 난수 결제KEY → mcustNo/충전금액 조회, 이름/이메일은 DB 조회해서 Charge 를 채움) =====
+
+    private PEAAutoChargeReq.Charge stubCharge() {
+        PEAAutoChargeReq.Charge c = new PEAAutoChargeReq.Charge();
+        c.setMcustNo("TEST0001");   // 난수 결제KEY 로 조회된 값
+        c.setChargeAmt(2000);
+        return c;
+    }
+
+    private CustInfoVO stubCust() {
+        CustInfoVO v = new CustInfoVO();
+        v.setCustNm("테스트일");
+        v.setEmailAddr("test0001@example.com");
+        return v;
+    }
+
+    private PEAAutoChargeReq.ChargeRanNum ranNumReq(String mcustNo, String stlmKey) {
+        PEAAutoChargeReq.ChargeRanNum req = new PEAAutoChargeReq.ChargeRanNum();
+        req.setMcustNo(mcustNo);
+        req.setStlmKey(stlmKey);
+        return req;
+    }
+
+    /** 요청 이력 조회(PEAAutoChargeDAO)와 고객정보 조회(PEAOtcDAO)만 stub 으로 대체한 서비스. */
+    private PEAAutoChargeServiceImpl posService(PEAAutoChargeReq.Charge dbRow, CustInfoVO cust) {
+        PEAAutoChargeDAO dao = (PEAAutoChargeDAO) Proxy.newProxyInstance(
+                PEAAutoChargeDAO.class.getClassLoader(), new Class<?>[]{PEAAutoChargeDAO.class},
+                (proxy, method, args) -> "selectAutoChrgTargetInfo".equals(method.getName()) ? dbRow : null);
+        PEAOtcDAO otcDao = (PEAOtcDAO) Proxy.newProxyInstance(
+                PEAOtcDAO.class.getClassLoader(), new Class<?>[]{PEAOtcDAO.class},
+                (proxy, method, args) -> "selectCustInfo".equals(method.getName()) ? cust : null);
+        return new PEAAutoChargeServiceImpl(dao, otcDao);
+    }
+
+    @Test
+    void selectAutoChrgTargetInfo_결제KEY로_조회한_mcustNo와_금액에_DB의_이름_이메일을_채움() throws Exception {
+        PEAAutoChargeReq.Charge charge = posService(stubCharge(), stubCust())
+                .selectAutoChrgTargetInfo(ranNumReq(null, "POSKEY00000000000001")); // 요청에 mcustNo 없어도 됨
+
+        assertEquals("TEST0001", charge.getMcustNo());
+        assertEquals(2000, charge.getChargeAmt());
+        assertEquals("테스트일", charge.getCustomerName());
+        assertEquals("test0001@example.com", charge.getCustomerEmail());
+        assertNull(charge.getAcntSeq());                               // 계좌는 지정 안 함 → requestAutoCharge 가 1순위 사용
+        assertEquals("POS_POSKEY00000000000001", charge.getOrderId()); // 결제KEY 로 orderId 고정(재호출 이중결제 방지)
+    }
+
+    @Test
+    void selectAutoChrgTargetInfo_결제KEY에_해당하는_요청정보가_없으면_예외() {
+        assertThrows(IllegalStateException.class,
+                () -> posService(null, stubCust()).selectAutoChrgTargetInfo(ranNumReq("TEST0001", "NOPE")));
+    }
+
+    @Test
+    void selectAutoChrgTargetInfo_고객정보가_없으면_중단() {
+        assertThrows(IllegalStateException.class,
+                () -> posService(stubCharge(), null).selectAutoChrgTargetInfo(ranNumReq(null, "POSKEY00000000000001")));
+    }
+
+    @Test
+    void selectAutoChrgTargetInfo_결제KEY_없으면_예외() {
+        PEAAutoChargeServiceImpl svc = posService(stubCharge(), stubCust());
+
+        assertThrows(IllegalArgumentException.class, () -> svc.selectAutoChrgTargetInfo(null));
+        assertThrows(IllegalArgumentException.class, () -> svc.selectAutoChrgTargetInfo(ranNumReq("TEST0001", null)));
+        assertThrows(IllegalArgumentException.class, () -> svc.selectAutoChrgTargetInfo(ranNumReq("TEST0001", " ")));
+    }
+
+    // ===== requestAutoChargeWithRandomNum (서비스 일원화: 조회 → Charge 채우기 → requestAutoCharge 를 서비스가 이어서 처리) =====
+
+    /** requestAutoCharge 호출만 가로채는 서비스 (실제 토스/NICE 호출 없이 "무엇을 넘겼는지"만 확인). */
+    private PEAAutoChargeServiceImpl intercepting(PEAAutoChargeReq.Charge dbRow, CustInfoVO cust,
+                                                  AtomicReference<PEAAutoChargeReq.Charge> called, PEAAutoChargeResVO result) {
+        PEAAutoChargeDAO dao = (PEAAutoChargeDAO) Proxy.newProxyInstance(
+                PEAAutoChargeDAO.class.getClassLoader(), new Class<?>[]{PEAAutoChargeDAO.class},
+                (proxy, method, args) -> "selectAutoChrgTargetInfo".equals(method.getName()) ? dbRow : null);
+        PEAOtcDAO otcDao = (PEAOtcDAO) Proxy.newProxyInstance(
+                PEAOtcDAO.class.getClassLoader(), new Class<?>[]{PEAOtcDAO.class},
+                (proxy, method, args) -> "selectCustInfo".equals(method.getName()) ? cust : null);
+        return new PEAAutoChargeServiceImpl(dao, otcDao) {
+            @Override
+            public PEAAutoChargeResVO requestAutoCharge(PEAAutoChargeReq.Charge reqVO) {
+                called.set(reqVO);
+                return result;
+            }
+        };
+    }
+
+    @Test
+    void requestAutoChargeWithRandomNum_조회한_Charge로_requestAutoCharge를_호출하고_결과를_그대로_돌려줌() throws Exception {
+        AtomicReference<PEAAutoChargeReq.Charge> called = new AtomicReference<>();
+        PEAAutoChargeResVO expected = new PEAAutoChargeResVO();
+
+        PEAAutoChargeResVO actual = intercepting(stubCharge(), stubCust(), called, expected)
+                .requestAutoChargeWithRandomNum(ranNumReq(null, "POSKEY00000000000001"));
+
+        assertSame(expected, actual);
+        PEAAutoChargeReq.Charge charge = called.get();
+        assertNotNull(charge);
+        assertEquals("TEST0001", charge.getMcustNo());
+        assertEquals(2000, charge.getChargeAmt());
+        assertEquals("테스트일", charge.getCustomerName());
+        assertEquals("test0001@example.com", charge.getCustomerEmail());
+        assertEquals("POS_POSKEY00000000000001", charge.getOrderId());
+    }
+
+    @Test
+    void requestAutoChargeWithRandomNum_조회_실패면_결제를_호출하지_않고_예외() {
+        AtomicReference<PEAAutoChargeReq.Charge> called = new AtomicReference<>();
+
+        assertThrows(IllegalStateException.class, () -> intercepting(null, stubCust(), called, new PEAAutoChargeResVO())
+                .requestAutoChargeWithRandomNum(ranNumReq(null, "NOPE")));
+        assertThrows(IllegalStateException.class, () -> intercepting(stubCharge(), null, called, new PEAAutoChargeResVO())
+                .requestAutoChargeWithRandomNum(ranNumReq(null, "POSKEY00000000000001")));
+        assertThrows(IllegalArgumentException.class, () -> intercepting(stubCharge(), stubCust(), called, new PEAAutoChargeResVO())
+                .requestAutoChargeWithRandomNum(ranNumReq(null, " ")));
+        assertNull(called.get()); // 세 경우 모두 결제 호출 없음
+    }
+
+    // ===== Charge JSON: 이메일/이름/orderId 는 클라이언트가 보내도 받지 않음 (@JsonIgnore) =====
+
+    @Test
+    void Charge는_이메일_이름_orderId를_JSON으로_받지_않는다() throws Exception {
+        String json = "{\"mcustNo\":\"TEST0001\",\"chargeAmt\":30000,"
+                + "\"customerEmail\":\"hack@example.com\",\"customerName\":\"해커\",\"orderId\":\"HACK_ORDER_1\"}";
+
+        PEAAutoChargeReq.Charge charge = new ObjectMapper().readValue(json, PEAAutoChargeReq.Charge.class);
+
+        assertEquals("TEST0001", charge.getMcustNo());
+        assertEquals(30000, charge.getChargeAmt());
+        assertNull(charge.getCustomerEmail());
+        assertNull(charge.getCustomerName());
+        assertNull(charge.getOrderId());
     }
 }
