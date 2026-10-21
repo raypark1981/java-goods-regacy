@@ -3,6 +3,7 @@ package hmmbl.pe.pea.service.dao;
 import hmmbl.pe.pea.vo.CustInfoVO;
 import hmmbl.pe.pea.vo.PEAOtcCreHisVO;
 import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Param;
 
 import java.util.Map;
 
@@ -14,6 +15,12 @@ public interface PEAOtcDAO {
 
     /** 고객별 OTC 생성 이력 중 최대 OTC_CRE_SEQ 조회. 등록 이력이 없으면 집계값이 NULL이 되어 MyBatis가 맵 자체를 null로 반환한다. */
     Map<String, Object> selectMaxOtcCreSeq(String mcustNo);
+
+    /**
+     * 활성 OTC 중 같은 값(OTC_BCD_CD)이 이미 있는지 건수 조회. 활성 = 미사용(USE_YN='N') + 유효종료일시 미경과.
+     * 발급(insertOtcCreHis) 전에 호출해서 활성 코드 중복을 막는다 (verifyOtc 는 OTC 값만으로 건을 찾기 때문).
+     */
+    int selectActiveOtcCnt(@Param("otcBcdCd") String otcBcdCd, @Param("nowDtm") String nowDtm);
 
     /** OTC 값(OTC_BCD_CD)으로 최신 발급 이력 조회. 없으면 null. */
     PEAOtcCreHisVO selectOtcCreHisByCode(String otcBcdCd);

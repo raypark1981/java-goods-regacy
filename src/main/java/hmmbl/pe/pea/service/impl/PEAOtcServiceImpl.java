@@ -31,6 +31,8 @@ public class PEAOtcServiceImpl implements PEAOtcService {
     private static final String OTC_CODE_DIGITS = "0123456789";
     // 임시 확인 TODO 실제 유효시간 정책 확인 필요. 현재는 임시값 5분.
     private static final long OTC_VALID_MINUTES = 5;
+    // 활성 OTC 와 값이 겹치면 다시 생성하는 최대 횟수 (20자리 중 14자리 난수라 현실적으로 1번에 끝남)
+    private static final int OTC_CODE_MAX_ATTEMPTS = 10;
 
     private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -46,7 +48,7 @@ public class PEAOtcServiceImpl implements PEAOtcService {
         LocalDateTime now = LocalDateTime.now();
         String issuDtm = now.format(DTM_FORMATTER);
         String vlidEndDtm = now.plusMinutes(OTC_VALID_MINUTES).format(DTM_FORMATTER);
-        String otcBcdCd = generateOtcCode();
+        String otcBcdCd = generateUniqueOtcCode(issuDtm);
 
         Map<String, Object> maxOtcCreSeqMap = peaOtcDAO.selectMaxOtcCreSeq(reqVO.getMcustNo());
         Number maxOtcCreSeq = maxOtcCreSeqMap == null ? null : (Number) maxOtcCreSeqMap.get("OTC_CRE_SEQ");
@@ -163,6 +165,22 @@ public class PEAOtcServiceImpl implements PEAOtcService {
             throw new IllegalStateException(
                     String.format("%s 값이 너무 깁니다. (실제: %d byte, 최대: %d byte)", fieldLabel, actualBytes, maxBytes));
         }
+    }
+
+    /**
+     * 활성(미사용 + 유효기간 내) OTC 와 겹치지 않는 값을 생성한다. insert 전에 DB 로 확인하고, 겹치면 다시 생성한다.
+     * verifyOtc 가 OTC 값만으로 발급 건을 찾기 때문에, 활성 코드가 둘 이상이면 엉뚱한 고객의 건이 검증될 수 있어서다.
+     * (확인과 insert 사이의 동시 발급 경합까지 막으려면 DB 유니크 인덱스가 따로 필요 - 문서의 "중복 방지" 참고)
+     */
+    private String generateUniqueOtcCode(String nowDtm) {
+        for (int attempt = 1; attempt <= OTC_CODE_MAX_ATTEMPTS; attempt++) {
+            String code = generateOtcCode();
+            if (peaOtcDAO.selectActiveOtcCnt(code, nowDtm) == 0) {
+                return code;
+            }
+            logger.warn("활성 OTC 와 값이 겹쳐 다시 생성 - 시도 {}/{}", attempt, OTC_CODE_MAX_ATTEMPTS);
+        }
+        throw new IllegalStateException("OTC 발급에 실패했습니다. 다시 시도해주세요.");
     }
 
     private String generateOtcCode() {

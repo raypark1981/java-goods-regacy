@@ -44,6 +44,21 @@
         WHERE MCUST_NO = #{mcustNo}
     </select>
 
+    <!--
+        활성 OTC 중 같은 값이 있는지 확인 (발급 전 중복 검사).
+        - 활성 = 아직 안 쓴 것(USE_YN='N') + 유효종료일시가 지나지 않은 것. verifyOtc 의 "사용됨/만료" 판정과 같은 기준
+          (만료 판정이 now > VLID_END_DTM 이므로 활성은 now <= VLID_END_DTM).
+        - 이미 사용했거나 만료된 코드와 같은 값이 나오는 건 허용 - verifyOtc 는 값으로 최신 이력(ISSU_DTM DESC)을 찾으므로 문제 없음.
+    -->
+    <select id="selectActiveOtcCnt" resultType="int">
+        /* PEAOtcDAO.selectActiveOtcCnt */
+        SELECT COUNT(*)
+        FROM AP_CUST_OTC_CRE_HIS
+        WHERE OTC_BCD_CD = #{otcBcdCd}
+          AND USE_YN = 'N'
+          AND VLID_END_DTM >= #{nowDtm}
+    </select>
+
     <select id="selectOtcCreHisByCode" parameterType="String" resultType="hmmbl.pe.pea.vo.PEAOtcCreHisVO">
         /* PEAOtcDAO.selectOtcCreHisByCode */
         SELECT

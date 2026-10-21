@@ -88,3 +88,21 @@ CREATE TABLE AP_CUST_OTC_CRE_HIS (
 
 - **발급(`PEAOtcServiceImpl.issueOtc`)**: `OTC_CRE_SEQ`는 `selectMaxOtcCreSeq(mcustNo)`로 해당 고객의 최댓값을 조회한 뒤 +1(없으면 1). `OTC_BCD_CD`는 `"750003"`으로 시작하는 20자리 숫자(뒤 14자리는 `SecureRandom`으로 채움), 유효시간은 임시로 발급시점 +5분(`OTC_VALID_MINUTES`, 확정 아님)
 - **검증(`PEAOtcServiceImpl.verifyOtc`)**: `OTC_BCD_CD`로 조회 → 존재/만료/사용여부 순으로 확인 → 정상이면 `USE_YN='Y'` + POS 전달값(`APRVL_LEDG_NO` 등) 저장. `updateOtcUsed` 쿼리에 `AND USE_YN='N'` 조건을 걸어, 동시에 같은 OTC로 두 번 검증 요청이 들어와도 하나만 성공하도록 방어했다.
+
+## 활성 OTC 코드 중복 방지 (2026-10-15)
+
+**요청**: 이력 테이블 insert 전에 DB 로 활성 바코드 중 중복 코드가 없는지 검사하는 로직 추가.
+
+**왜 필요한가**: `verifyOtc` 는 `OTC_BCD_CD`(OTC 값)만으로 발급 건을 찾는다(`selectOtcCreHisByCode`, 값이 같으면 최신 `ISSU_DTM` 1건). 활성 코드가 둘 이상 겹치면 엉뚱한 고객의 건이 검증될 수 있다.
+
+**구현**
+- `PEAOtcDAO.selectActiveOtcCnt(otcBcdCd, nowDtm)`: `USE_YN='N'` 이고 `VLID_END_DTM >= nowDtm` 인 같은 코드 건수. (활성 = 미사용 + 유효기간 미경과. `verifyOtc` 의 만료 판정 `now > VLID_END_DTM` 과 같은 기준)
+- `PEAOtcServiceImpl.issueOtc`: 코드를 만든 뒤 **insert 전에** 위 쿼리로 확인하고, 겹치면 다시 생성(최대 10회). 계속 겹치면 insert 없이 `OTC 발급에 실패했습니다. 다시 시도해주세요.` 로 실패.
+- 이미 사용했거나 만료된 코드와 같은 값이 나오는 건 허용 (`verifyOtc` 가 최신 이력을 찾으므로 문제 없음).
+
+**한계 (적용 안 함)**: 확인과 insert 사이에 다른 요청이 같은 코드를 발급하는 동시 경합까지는 못 막는다. 100% 막으려면 DB 유니크 인덱스가 필요하다. 만료 시각은 인덱스에 못 넣어서 "미사용 코드 전체"가 대상이 된다 (만료됐지만 안 쓴 코드와 같은 값이 나오면 insert 가 유니크 위반 → 재시도 처리 필요).
+
+```sql
+CREATE UNIQUE INDEX UX_AP_CUST_OTC_CRE_HIS_01
+    ON AP_CUST_OTC_CRE_HIS (CASE WHEN USE_YN = 'N' THEN OTC_BCD_CD END);
+```
