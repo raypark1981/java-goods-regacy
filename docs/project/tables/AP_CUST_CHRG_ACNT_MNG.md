@@ -14,7 +14,7 @@
 | 1 | PK | MCUST_NO | 통합고객번호 | VARCHAR2(10) | N | |
 | 2 | PK | ACNT_SEQ | 계좌 순번 | NUMBER | N | |
 | 3 | | CUST_KEY | 고객KEY | VARCHAR2(128) | N | UUID, 용어신청 완료 |
-| 4 | | BILL_KEY | 계산KEY | VARCHAR2(128) | N | 용어신청 완료 |
+| 4 | | BILL_KEY | 계산KEY(빌링키) | VARCHAR2(128) | **Y** | 용어신청 완료. **계좌 삭제 시 토스 빌링키를 삭제한 뒤 NULL 로 비운다** (원래 NOT NULL 이면 NULL 허용으로 바꿔야 함 - 아래 ALTER) |
 | 5 | | BANK_GBCD | 은행구분코드 | VARCHAR2(4) | N | 노스 은행코드 |
 | 6 | | BANK_ACNT_NM | 은행계좌이름 | VARCHAR2(20) | Y | |
 | 7 | | ACNT_NO | 계좌번호 | VARCHAR2(50) | Y | |
@@ -25,6 +25,7 @@
 | 12 | | CHGP_ID | 변경자ID | VARCHAR2(100) | N | |
 | 13 | | CHGP_IP | 변경자IP | VARCHAR2(30) | N | |
 | 14 | | CHG_DTM | 변경일시 | VARCHAR2(14) | N | yyyyMMddHHmmss |
+| 15 | | DEL_YN | 삭제여부 | VARCHAR2(1) | N | 기본 'N'. 계좌 삭제는 row를 지우지 않고 'Y'로 UPDATE (논리 삭제) |
 
 ---
 
@@ -46,6 +47,7 @@ CREATE TABLE AP_CUST_CHRG_ACNT_MNG (
     CHGP_ID       VARCHAR2(100) NOT NULL,  -- 변경자ID
     CHGP_IP       VARCHAR2(30)  NOT NULL,  -- 변경자IP
     CHG_DTM       VARCHAR2(14)  NOT NULL,  -- 변경일시 (yyyyMMddHHmmss)
+    DEL_YN        VARCHAR2(1)   DEFAULT 'N' NOT NULL,  -- 삭제여부 (Y=삭제된 계좌, 논리 삭제)
     CONSTRAINT PK_AP_CUST_CHRG_ACNT_MNG PRIMARY KEY (MCUST_NO, ACNT_SEQ)
 );
 
@@ -64,10 +66,22 @@ COMMENT ON COLUMN AP_CUST_CHRG_ACNT_MNG.REG_DTM      IS '등록일시';
 COMMENT ON COLUMN AP_CUST_CHRG_ACNT_MNG.CHGP_ID      IS '변경자ID';
 COMMENT ON COLUMN AP_CUST_CHRG_ACNT_MNG.CHGP_IP      IS '변경자IP';
 COMMENT ON COLUMN AP_CUST_CHRG_ACNT_MNG.CHG_DTM      IS '변경일시';
+COMMENT ON COLUMN AP_CUST_CHRG_ACNT_MNG.DEL_YN       IS '삭제여부 (Y=삭제, 논리 삭제)';
 
 ```
 
 > **2026-08-18 변경**: `ACNT_SEQ`는 전역 시퀀스가 아니라 **고객(MCUST_NO)별로 1부터 증가**하는 값으로 변경. `insertChrgAcnt` 호출 전 `selectMaxAcntSeq(mcustNo)`로 해당 고객의 현재 최대값을 조회해서 +1한 값을 넣는다 (없으면 1). 이에 따라 `AP_CUST_CHRG_ACNT_MNG_SEQ` 시퀀스는 더 이상 사용하지 않는다.
+
+> **DEL_YN 추가 (논리 삭제)**: 계좌 삭제(`deleteChrgAcnt`)는 DELETE 대신 `DEL_YN='Y'` UPDATE로 바뀌었다.
+> 이미 만들어진 테이블에는 아래 ALTER를 먼저 실행해야 한다 (실행 전에는 매퍼가 `DEL_YN` 컬럼을 못 찾아 계좌 조회/등록이 모두 오류가 난다).
+> ```sql
+> ALTER TABLE AP_CUST_CHRG_ACNT_MNG ADD (DEL_YN VARCHAR2(1) DEFAULT 'N' NOT NULL);
+> COMMENT ON COLUMN AP_CUST_CHRG_ACNT_MNG.DEL_YN IS '삭제여부 (Y=삭제, 논리 삭제)';
+> ```
+> - 계좌 삭제(`deleteChrgAcnt`)는 **토스 빌링키 삭제 API(`DELETE /v1/billing/{billingKey}`)를 먼저 호출하고, 성공하면** `DEL_YN='Y'` + `BILL_KEY=NULL` 로 UPDATE 한다. 토스 삭제가 실패하면 DB 는 그대로 둬서(BILL_KEY 유지) 재시도할 수 있다.
+> - `BILL_KEY` 가 NOT NULL 컬럼이면 먼저 `ALTER TABLE AP_CUST_CHRG_ACNT_MNG MODIFY (BILL_KEY NULL);` 을 실행해야 삭제가 동작한다.
+> - 조회(`selectChrgAcntList`, `selectBillingKey`)는 `DEL_YN='Y'`를 제외한다.
+> - `selectMaxAcntSeq`는 삭제된 계좌도 센다. 삭제된 row도 PK(MCUST_NO, ACNT_SEQ)를 계속 차지해서, 안 세면 새 계좌가 삭제된 번호를 받아 PK 중복이 난다.
 
 ---
 
@@ -78,5 +92,5 @@ COMMENT ON COLUMN AP_CUST_CHRG_ACNT_MNG.CHG_DTM      IS '변경일시';
 SELECT * FROM AP_CUST_CHRG_ACNT_MNG;
 
 -- 특정 회원의 등록 계좌 목록 (우선순위순)
-SELECT * FROM AP_CUST_CHRG_ACNT_MNG WHERE MCUST_NO = 'TEST0001' ORDER BY LVL_PRTY ASC;
+SELECT * FROM AP_CUST_CHRG_ACNT_MNG WHERE MCUST_NO = 'TEST0001' AND DEL_YN = 'N' ORDER BY LVL_PRTY ASC;
 ```

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+    "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<mapper namespace="hmmbl.pe.peb.service.dao.PEBChargeAuthDAO">
+
+    <select id="selectDbNow" resultType="string">
+        /* PEBChargeAuthDAO.selectDbNow */
+        SELECT TO_CHAR(SYSDATE, 'YYYYMMDDHH24MISS') FROM DUAL
+    </select>
+
+    <!-- 충전 인증 완료 확인용. 인증 시작 시각(DB 시각)부터 validSec초 사이에, 이 고객이 해당 목적/유형으로 남긴 간편인증 이력.
+         CU_SIMP_CERT_HIS 는 인증 성공/실패와 상관없이 한 row가 들어가는 테이블이지만, 여기서는 row가 있으면 인증 완료로 본다.
+         결과 Map 의 키는 컬럼명 그대로 대문자(SIMP_CERT_REQN_SEQ, MCUST_NO, REG_DTM)다. REG_DTM 은 VARCHAR2(14) yyyyMMddHHmmss 문자열이라 문자열 그대로 범위 비교한다.
+         (MCUST_NO, CERT_PURPSE_GBCD, REG_DTM) 인덱스가 있어야 2초 폴링을 견딘다. -->
+    <select id="selectSimpCertList" resultType="java.util.Map">
+        /* PEBChargeAuthDAO.selectSimpCertList */
+        SELECT
+            SIMP_CERT_REQN_SEQ
+          , MCUST_NO
+          , REG_DTM
+        FROM
+            CU_SIMP_CERT_HIS
+        WHERE
+            MCUST_NO = #{mcustNo}
+            AND CERT_PURPSE_GBCD = #{certPurpseGbcd}
+            AND CERT_TYPE_GBCD = #{certTypeGbcd}
+            AND REG_DTM BETWEEN #{startDtm}
+                            AND TO_CHAR(TO_DATE(#{startDtm}, 'YYYYMMDDHH24MISS') + NUMTODSINTERVAL(#{validSec}, 'SECOND'), 'YYYYMMDDHH24MISS')
+        ORDER BY
+            REG_DTM ASC
+    </select>
+
+</mapper>

@@ -1,0 +1,351 @@
+package hmmbl.pe.peb.service.impl;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import hmmbl.pe.pea.service.dao.PEAAutoChargeDAO;
+import hmmbl.pe.pea.vo.PEAAutoChargeVO;
+import hmmbl.pe.peb.service.PEBChargeAuthPushSender;
+import hmmbl.pe.peb.service.dao.PEBChargeAuthDAO;
+import hmmbl.pe.peb.vo.PEBChargeAuthReq;
+import hmmbl.pe.peb.vo.PEBChargeAuthResVO;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
+
+import java.lang.reflect.Proxy;
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+public class PEBChargeAuthServiceImplTest {
+
+    /** 시간을 마음대로 흘려보낼 수 있는 시계. 서비스와 저장소가 같은 시계를 본다. */
+    private static class FakeClock {
+        long now = 1_000_000L;
+
+        void advanceSec(long sec) {
+            now += sec * 1000L;
+        }
+    }
+
+    /** Redis 서버 없이 쓰는 가짜 StringRedisTemplate. opsForValue 의 set/get 을 TTL 까지 흉내 낸다(시간은 FakeClock). */
+    private static class FakeRedisTemplate extends StringRedisTemplate {
+        private final FakeClock clock;
+        private final Map<String, String> values = new HashMap<>();
+        private final Map<String, Long> expiresAt = new HashMap<>();
+        final List<String> setCalls = new ArrayList<>();
+
+        FakeRedisTemplate(FakeClock clock) {
+            this.clock = clock;
+        }
+
+        String value(String key) {
+            Long expire = expiresAt.get(key);
+            if (expire != null && clock.now >= expire) {
+                values.remove(key);
+                expiresAt.remove(key);
+            }
+            return values.get(key);
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public ValueOperations<String, String> opsForValue() {
+            return (ValueOperations<String, String>) Proxy.newProxyInstance(
+                    ValueOperations.class.getClassLoader(), new Class<?>[]{ValueOperations.class},
+                    (proxy, method, args) -> {
+                        String key = (String) args[0];
+                        switch (method.getName()) {
+                            case "set":
+                                values.put(key, (String) args[1]);
+                                if (args.length == 2) {   // set(key, value) : 만료 없이 저장 (이후 expireAt 으로 만료를 건다)
+                                    setCalls.add("set " + key);
+                                    expiresAt.remove(key);
+                                } else {                  // set(key, value, timeout, unit)
+                                    setCalls.add("set " + key + " ttl=" + args[2] + " " + args[3]);
+                                    expiresAt.put(key, clock.now + ((Long) args[2]) * 1000L);
+                                }
+                                return null;
+                            case "get":
+                                return value(key);
+                            default:
+                                throw new UnsupportedOperationException(method.getName());
+                        }
+                    });
+        }
+    }
+
+    private static class StubDao implements PEBChargeAuthDAO {
+        String dbNow = "20261103100000";
+        /** 조회할 때마다 돌려줄 간편인증 이력 (실제로는 SQL 이 시간/고객으로 걸러 주는 부분을 테스트에서는 직접 정함) */
+        List<Map<String, Object>> rows = new ArrayList<>();
+        // 마지막 조회 인자 기록
+        String lastMcustNo;
+        String lastStartDtm;
+        int lastValidSec;
+        String lastPurpse;
+        String lastType;
+
+        @Override
+        public String selectDbNow() {
+            return dbNow;
+        }
+
+        @Override
+        public List<Map<String, Object>> selectSimpCertList(String mcustNo, String startDtm, int validSec, String certPurpseGbcd, String certTypeGbcd) {
+            lastMcustNo = mcustNo;
+            lastStartDtm = startDtm;
+            lastValidSec = validSec;
+            lastPurpse = certPurpseGbcd;
+            lastType = certTypeGbcd;
+            return rows;
+        }
+
+        void addRow(long seq) {
+            Map<String, Object> row = new HashMap<>();
+            row.put("SIMP_CERT_REQN_SEQ", new BigDecimal(seq));   // Oracle NUMBER 는 BigDecimal 로 온다
+            row.put("MCUST_NO", "TEST0001");
+            rows.add(row);
+        }
+    }
+
+    private static class RecordingPushSender implements PEBChargeAuthPushSender {
+        final List<String> sent = new ArrayList<>();
+        boolean shouldFail;
+
+        @Override
+        public void send(String mcustNo, String authId, String pushMessage, String deepLink) throws Exception {
+            if (shouldFail) {
+                throw new IllegalStateException("push server down");
+            }
+            sent.add(mcustNo + "|" + authId + "|" + deepLink + "|" + pushMessage);
+        }
+    }
+
+    /** 충전계좌 조회(selectChrgAcntList)만 가짜로 응답하는 DAO. 조회한 조건을 기록한다. */
+    private static class AccountDaoStub {
+        List<PEAAutoChargeVO> accounts = new ArrayList<>();
+        PEAAutoChargeVO lastFilter;
+        final PEAAutoChargeDAO dao = (PEAAutoChargeDAO) Proxy.newProxyInstance(
+                PEAAutoChargeDAO.class.getClassLoader(), new Class<?>[]{PEAAutoChargeDAO.class},
+                (proxy, method, args) -> {
+                    if ("selectChrgAcntList".equals(method.getName())) {
+                        lastFilter = (PEAAutoChargeVO) args[0];
+                        return accounts;
+                    }
+                    throw new UnsupportedOperationException(method.getName());
+                });
+
+        void setAccount(String bankAcntNm, String acntNo) {
+            PEAAutoChargeVO account = new PEAAutoChargeVO();
+            account.setBankAcntNm(bankAcntNm);
+            account.setAcntNo(acntNo);
+            accounts = new ArrayList<>(List.of(account));
+        }
+    }
+
+    private FakeClock clock;
+    private AccountDaoStub accountDao;
+    private StubDao dao;
+    private RecordingPushSender pushSender;
+    private FakeRedisTemplate redis;
+    private PEBChargeAuthServiceImpl service;
+
+    @BeforeEach
+    void setUp() {
+        clock = new FakeClock();
+        dao = new StubDao();
+        accountDao = new AccountDaoStub();
+        accountDao.setAccount("우리은행", "1002123457392");
+        pushSender = new RecordingPushSender();
+        redis = new FakeRedisTemplate(clock);
+        service = new PEBChargeAuthServiceImpl(redis, pushSender, dao, accountDao.dao) {
+            @Override
+            protected long nowMillis() {
+                return clock.now;
+            }
+        };
+    }
+
+    private PEBChargeAuthReq.AuthPush pushReq() {
+        PEBChargeAuthReq.AuthPush reqVO = new PEBChargeAuthReq.AuthPush();
+        reqVO.setMcustNo("TEST0001");
+        reqVO.setChrgAmt(100000);
+        reqVO.setAcntSeq(1);
+        return reqVO;
+    }
+
+    @Test
+    void 푸시요청하면_PENDING_3분_푸시발송_DB시각이_Redis에_저장된다() throws Exception {
+        PEBChargeAuthResVO.Push res = service.requestAuthPush(pushReq());
+
+        assertNotNull(res.getAuthId());
+        assertEquals("PENDING", res.getStatus());
+        assertEquals(180, res.getRemainSec());
+        assertEquals("Y", res.getPushYn());
+        assertTrue(res.getPushMessage().contains("우리 ****7392 계좌에서 100,000원을 충전합니다."), res.getPushMessage());
+
+        // 계좌 정보는 요청값이 아니라 이 고객의 충전계좌에서 조회한다
+        assertEquals("TEST0001", accountDao.lastFilter.getMcustNo());
+        assertEquals(1, accountDao.lastFilter.getAcntSeq());
+
+        assertEquals(1, pushSender.sent.size());
+        assertTrue(pushSender.sent.get(0).contains(res.getQrValue()), pushSender.sent.get(0));
+
+        // 인증 시작 기준은 WAS 가 아니라 DB 시각이어야 한다
+        assertTrue(redis.value(res.getAuthId() + ":event:authpush").contains("\"dbStartDtm\":\"20261103100000\""));
+    }
+
+    @Test
+    void 인증요청은_UUID키로_저장하고_값과_만료를_상대_TTL로_한번에_넣는다() throws Exception {
+        String authId = service.requestAuthPush(pushReq()).getAuthId();
+
+        // 인증 요청번호 = UUID (암호화/해시 없음)
+        assertTrue(authId.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"), authId);
+
+        // 값과 만료를 한 번에, 절대 시각(expireAt)이 아니라 "N초 뒤"로 (유효시간 180초 + 여유 60초 = 240초)
+        String key = authId + ":event:authpush";
+        assertEquals(List.of("set " + key + " ttl=240 SECONDS"), redis.setCalls);
+    }
+
+    @Test
+    void 푸시발송이_실패해도_요청은_성공하고_pushYn_N이다() throws Exception {
+        pushSender.shouldFail = true;
+
+        PEBChargeAuthResVO.Push res = service.requestAuthPush(pushReq());
+
+        assertEquals("N", res.getPushYn());
+        assertEquals("PENDING", service.getAuthStatus(res.getAuthId()).getStatus());
+    }
+
+    @Test
+    void 이력이_없으면_PENDING_이력이_생기면_APPROVED이고_조회조건은_고객_시각_목적_유형이다() throws Exception {
+        String authId = service.requestAuthPush(pushReq()).getAuthId();
+
+        clock.advanceSec(30);
+        PEBChargeAuthResVO.Status waiting = service.getAuthStatus(authId);
+        assertEquals("PENDING", waiting.getStatus());
+        assertEquals(150, waiting.getRemainSec());
+        assertEquals("TEST0001", dao.lastMcustNo);
+        assertEquals("20261103100000", dao.lastStartDtm);
+        assertEquals(180, dao.lastValidSec);
+        assertEquals("32", dao.lastPurpse);
+        assertEquals("04", dao.lastType);
+
+        dao.addRow(23409L);
+        clock.advanceSec(2);
+        PEBChargeAuthResVO.Status done = service.getAuthStatus(authId);
+        assertEquals("APPROVED", done.getStatus());
+        assertEquals(0, done.getRemainSec());
+
+        // 완료 후에도 같은 답 (이력 조회가 사라져도)
+        dao.rows.clear();
+        clock.advanceSec(60);
+        assertEquals("APPROVED", service.getAuthStatus(authId).getStatus());
+    }
+
+    @Test
+    void 같은_고객이_동시에_건_요청은_인증이력_한건으로_모두_완료된다() throws Exception {
+        // 인증 row 에는 어느 요청의 인증인지가 없어서 중복 사용을 막지 않는다 (알고 감수하는 동작)
+        String authA = service.requestAuthPush(pushReq()).getAuthId();
+        String authB = service.requestAuthPush(pushReq()).getAuthId();
+        dao.addRow(100L);
+
+        assertEquals("APPROVED", service.getAuthStatus(authA).getStatus());
+        assertEquals("APPROVED", service.getAuthStatus(authB).getStatus());
+    }
+
+    @Test
+    void 유효시간이_지나면_EXPIRED() throws Exception {
+        String authId = service.requestAuthPush(pushReq()).getAuthId();
+
+        clock.advanceSec(PEBChargeAuthServiceImpl.VALID_SEC);
+        PEBChargeAuthResVO.Status status = service.getAuthStatus(authId);
+
+        assertEquals("EXPIRED", status.getStatus());
+        assertEquals(0, status.getRemainSec());
+    }
+
+    @Test
+    void 만료후_여유시간이_지나면_저장소에서_사라져_존재하지_않는_요청이다() throws Exception {
+        String authId = service.requestAuthPush(pushReq()).getAuthId();
+
+        clock.advanceSec(PEBChargeAuthServiceImpl.VALID_SEC + PEBChargeAuthServiceImpl.KEEP_AFTER_EXPIRE_SEC - 1);
+        assertEquals("EXPIRED", service.getAuthStatus(authId).getStatus());
+
+        clock.advanceSec(2);
+        assertThrows(IllegalStateException.class, () -> service.getAuthStatus(authId));
+    }
+
+    @Test
+    void 테스트승인은_이력_없이_APPROVED가_되고_만료된_요청은_승인할_수_없다() throws Exception {
+        String authId = service.requestAuthPush(pushReq()).getAuthId();
+
+        assertEquals("APPROVED", service.approveAuthForTest(authId).getStatus());
+        assertEquals("APPROVED", service.getAuthStatus(authId).getStatus());
+
+        String expired = service.requestAuthPush(pushReq()).getAuthId();
+        clock.advanceSec(PEBChargeAuthServiceImpl.VALID_SEC);
+        assertThrows(IllegalStateException.class, () -> service.approveAuthForTest(expired));
+    }
+
+    @Test
+    void 필수값이_없거나_잘못되면_예외() {
+        PEBChargeAuthReq.AuthPush noCust = pushReq();
+        noCust.setMcustNo("");
+        assertThrows(IllegalArgumentException.class, () -> service.requestAuthPush(noCust));
+
+        PEBChargeAuthReq.AuthPush zeroAmt = pushReq();
+        zeroAmt.setChrgAmt(0);
+        assertThrows(IllegalArgumentException.class, () -> service.requestAuthPush(zeroAmt));
+
+        assertThrows(IllegalStateException.class, () -> service.getAuthStatus("없는-번호"));
+        assertThrows(IllegalArgumentException.class, () -> service.getAuthStatus(""));
+    }
+
+    @Test
+    void 푸시문구는_조회한_계좌의_은행명_뒤_은행을_떼고_끝4자리를_쓴다() throws Exception {
+        accountDao.setAccount("KB국민은행", "123456783998");
+
+        assertTrue(service.requestAuthPush(pushReq()).getPushMessage().contains("KB국민 ****3998 계좌에서"));
+    }
+
+    @Test
+    void 은행명이_없는_계좌는_은행명을_생략한다() throws Exception {
+        accountDao.setAccount(null, "1002123457392");
+
+        assertTrue(service.requestAuthPush(pushReq()).getPushMessage().contains("등록하신 ****7392 계좌에서"));
+    }
+
+    @Test
+    void 계좌순번이_없거나_이_고객의_계좌가_아니면_예외이고_푸시는_나가지_않는다() {
+        PEBChargeAuthReq.AuthPush noSeq = pushReq();
+        noSeq.setAcntSeq(null);
+        assertThrows(IllegalArgumentException.class, () -> service.requestAuthPush(noSeq));
+
+        accountDao.accounts = new ArrayList<>();   // 조회 결과 없음 (남의 계좌 / 삭제된 계좌 / 없는 계좌)
+        assertThrows(IllegalStateException.class, () -> service.requestAuthPush(pushReq()));
+
+        assertEquals(0, pushSender.sent.size());
+    }
+
+    @Test
+    void 남은시간_0도_JSON에서_빠지지_않는다() throws Exception {
+        // BaseVo 가 NON_EMPTY 라서, 만료/승인 시 remainSec=0 이 응답에서 사라지면 화면이 NaN 처리를 해야 한다.
+        String authId = service.requestAuthPush(pushReq()).getAuthId();
+        clock.advanceSec(PEBChargeAuthServiceImpl.VALID_SEC);
+
+        String json = new ObjectMapper().writeValueAsString(service.getAuthStatus(authId));
+
+        assertTrue(json.contains("\"remainSec\":0"), json);
+        assertTrue(json.contains("\"status\":\"EXPIRED\""), json);
+    }
+}

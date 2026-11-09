@@ -135,6 +135,23 @@ public class PEAAutoChargeController extends BaseController {
         }
     }
 
+    /**
+     * POS 승인 서버(C)용 자동충전 사용취소. C 가 원 충전(10)과 같은 결제KEY 로 사용취소(40) 행을 만들어 호출한다.
+     * 서비스가 결제KEY 로 원 충전을 조회해 취소(토스 → 나이스)하고 결과를 사용취소(40) 행에 갱신한다. 컨트롤러는 서비스 한 번만 호출.
+     */
+    @Operation(summary = "자동충전 사용취소 호출 POS용", description = "C 승인 서버가 만든 사용취소(40) 행의 난수 결제KEY로 원 충전을 찾아 토스 → 나이스 순으로 취소하고 결과를 난수 테이블에 남긴다.")
+    @RequestMapping(value = "/autoChargeCancelPos.nhd", method = RequestMethod.POST)
+    @ResponseBody
+    public ResultData<PEAAutoChargeResVO> cancelAutoChargeWithRandomNum(@RequestBody PEAAutoChargeReq.CancelRanNum reqVO) {
+        try {
+            return ResultData.success(peaAutoChargeService.cancelAutoChargeWithRandomNum(reqVO));
+        } catch (Exception e) {
+            logger.error("자동충전(POS) 사용취소 실패 - stlmKey: {}, mcustNo: {}",
+                    reqVO == null ? null : reqVO.getStlmKey(), reqVO == null ? null : reqVO.getMcustNo(), e);
+            return ResultData.fail(e.getMessage());
+        }
+    }
+
     /** 자동충전 설정 조회. */
     @Operation(summary = "자동충전 설정 조회", description = "고객의 자동충전 설정(사용여부, 1/2순위 계좌)을 조회한다.")
     @RequestMapping(value = "/autoChargeInquiry.nhd", method = RequestMethod.POST)
@@ -259,7 +276,7 @@ public class PEAAutoChargeController extends BaseController {
     }
 
     /** 등록계좌 삭제. */
-    @Operation(summary = "등록계좌 삭제", description = "충전계좌를 삭제한다. 자동충전/예약충전에 사용 중인 계좌는 삭제할 수 없다. 삭제 후 갱신된 목록을 반환한다.")
+    @Operation(summary = "등록계좌 삭제", description = "충전계좌를 삭제한다(토스 빌링키 삭제 후 DEL_YN=Y 논리 삭제 + BILL_KEY NULL). 자동충전/예약충전에 사용 중인 계좌는 삭제할 수 없다. 삭제 후 갱신된 목록을 반환한다.")
     @RequestMapping(value = "/chrgAcntDelete.nhd", method = RequestMethod.POST)
     @ResponseBody
     public ResultData<List<PEAAutoChargeVO>> deleteChrgAcnt(@RequestBody PEAAutoChargeReq.ChrgAcntDelete reqVO) {
@@ -292,6 +309,8 @@ public class PEAAutoChargeController extends BaseController {
             @RequestParam(required = false) String authKey,
             @RequestParam(required = false) String customerKey,
             @RequestParam(required = false) String message,
+            // 예약충전 화면에서 등록하는 경우 Y (successUrl 에 붙여서 넘긴다). 자동충전 1/2순위를 밀어내지 않고 계좌만 등록한다.
+            @RequestParam(required = false) String rsvChrgYn,
             HttpServletRequest request) {
 
         if (authKey == null || customerKey == null) {
@@ -309,6 +328,7 @@ public class PEAAutoChargeController extends BaseController {
         reqVO.setMcustNo(mcustNo);
         // billingAuth.jsp가 토스 SDK를 method: "TRANSFER"로 고정 호출하고 있어 동일하게 맞춤.
         reqVO.setPayMethod("TRANSFER");
+        reqVO.setRsvChrgYn(rsvChrgYn);
 
         try {
             PEAAutoChargeResVO resVO = peaAutoChargeService.issueBillingKey(reqVO, request);

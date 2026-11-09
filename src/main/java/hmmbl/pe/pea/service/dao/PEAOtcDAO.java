@@ -28,6 +28,9 @@ public interface PEAOtcDAO {
     /** OTC 사용(검증 성공) 처리. USE_YN='Y' 등 갱신. 실제 갱신된 row 수를 반환한다. */
     int updateOtcUsed(PEAOtcCreHisVO otcVO);
 
+    /** 고객의 카드번호(PE_CRD_MST.PREP_CRD_NO) 조회. 카드 정보가 없으면 null. OTC 발급 시 CRD_NO 에 채운다. */
+    String selectCustCrdNo(String mcustNo);
+
     /**
      * CU_CUST_INF 고객 표시정보(이름/이메일) 조회. 존재하지 않으면 null.
      * 존재여부 확인(validateCustExists)과 자동충전 토스 결제요청용 고객명/이메일 조회에 공용으로 쓴다.

@@ -23,6 +23,10 @@ public class PEAAutoChargeReq {
 
         @Schema(example = "TRANSFER")
         private String payMethod;   // 결제수단 (PayMethod 코드값)
+
+        @Schema(description = "예약충전 화면에서의 계좌 등록 여부. Y 이면 자동충전 1/2순위를 밀어내는 로직을 타지 않고 계좌만 등록한다. "
+                + "N/미입력이면 기존처럼 새 계좌를 자동충전 1순위로 등록(기존 1순위는 2순위로 이동)한다.", example = "N")
+        private String rsvChrgYn;
     }
 
     @Getter
@@ -48,6 +52,9 @@ public class PEAAutoChargeReq {
 
         @JsonIgnore
         private String customerName;  // 고객명 (회사: 세션 / POS: DB 조회). 토스 결제 요청용
+
+        @JsonIgnore
+        private String stlmKey;       // 난수 결제KEY. POS 요청이면 값이 있고, 있으면 결제 결과를 난수 테이블(AP_AUTO_CHRG_REQN_HIS)에 갱신한다
 
         @JsonIgnore
         private String orderId;       // 토스 주문ID. POS 는 POS_+결제KEY 로 고정(재호출 이중결제 방지), 그 외엔 서버가 자동 생성
@@ -77,6 +84,28 @@ public class PEAAutoChargeReq {
 
         @Schema(example = "TRANSFER")
         private String payMethod;    // 결제수단 (PayMethod 코드값)
+
+        // 아래 2개는 클라이언트 JSON 으로 받지 않는다(@JsonIgnore) - POS 취소(autoChargeCancelPos)가 서버에서 채울 때만 쓴다.
+        @JsonIgnore
+        private String stlmKey;         // 난수 결제KEY. 있으면 취소 결과를 난수 테이블(AP_AUTO_CHRG_REQN_HIS)의 사용취소(40) 행에 갱신한다
+        @JsonIgnore
+        private String alcoChrgAprvlNo; // 원 충전의 나이스 충전 승인번호. 있으면 토스 취소 뒤에 나이스 충전 취소도 호출한다
+    }
+
+    /** POS 승인 서버(C)가 호출하는 자동충전 취소 요청(난수 결제KEY). 취소할 결제는 결제KEY 로 원 충전(10) 행에서 조회한다. */
+    @Getter
+    @Setter
+    public static class CancelRanNum extends BaseVo {
+        private static final long serialVersionUID = 1L;
+
+        @Schema(example = "TEST0001", description = "선택. 없으면 결제KEY 로 조회한 고객번호를 쓴다. 있으면 결제KEY 의 고객과 일치해야 한다.")
+        private String mcustNo;       // 통합고객번호 (선택)
+
+        @Schema(example = "POSKEY00000000000001", description = "원 충전(10)과 같은 난수 결제KEY. C 가 사용취소(40) 행을 같은 키로 만들어 둔다")
+        private String stlmKey;       // 결제KEY (난수)
+
+        @Schema(example = "고객 사용취소", description = "선택. 없으면 기본 사유를 쓴다")
+        private String cancelReason;  // 취소 사유 (선택)
     }
 
     @Getter
@@ -200,6 +229,9 @@ public class PEAAutoChargeReq {
 
         @Schema(example = "TEST0001")
         private String mcustNo; // 통합고객번호
+
+        @Schema(description = "목록 구분. Y=예약충전 계좌목록(계좌 등록된 순), N/미입력=자동충전 계좌목록(자동충전 1순위, 2순위 먼저, 나머지는 등록된 순)", example = "N")
+        private String rsvChrgYn;
     }
 
     @Getter

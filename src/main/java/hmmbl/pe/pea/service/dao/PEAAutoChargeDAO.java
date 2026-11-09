@@ -3,6 +3,7 @@ package hmmbl.pe.pea.service.dao;
 import hmmbl.pe.pea.vo.PEAAutoChargeReq;
 import hmmbl.pe.pea.vo.PEAAutoChargeVO;
 import hmmbl.pe.pea.vo.PEAAutoChrgReqDtlVO;
+import hmmbl.pe.pea.vo.PEAAutoChrgReqnHisVO;
 import hmmbl.pe.pea.vo.PEAPntAutoChrgHisVO;
 import hmmbl.pe.pea.vo.PEAPntInfVO;
 import hmmbl.pe.pea.vo.PEAPntPriorityVO;
@@ -27,7 +28,7 @@ public interface PEAAutoChargeDAO {
      */
     List<PEAAutoChargeVO> selectChrgAcntList(PEAAutoChargeVO acntVO);
 
-    /** 충전계좌 삭제 (하드 삭제). 자동/예약충전에 사용 중이면 서비스단에서 막은 뒤 호출한다. 삭제된 row 수 반환. */
+    /** 충전계좌 삭제 (논리 삭제: DEL_YN='Y' 로 UPDATE). 자동/예약충전에 사용 중이면 서비스단에서 막은 뒤 호출한다. 변경된 row 수 반환. */
     int deleteChrgAcnt(PEAAutoChargeVO acntVO);
 
     /**
@@ -92,6 +93,18 @@ public interface PEAAutoChargeDAO {
      * C 승인 서버가 AP_AUTO_CHRG_REQN_HIS 에 저장해 둔 고객번호(결제KEY 로 조회)와 충전금액. 계좌는 비워 두며 requestAutoCharge 가 고객의 자동충전 1순위 계좌를 쓴다.
      */
     PEAAutoChargeReq.Charge selectAutoChrgTargetInfo(PEAAutoChargeReq.ChargeRanNum reqVO);
+
+    /**
+     * POS 사용취소 요청(결제KEY)의 취소 대상 조회. 사용취소(40) 행이 미처리(RESP_CD NULL)이고, 같은 결제KEY 의 원 충전(10) 행이 성공(0000)일 때만 나온다.
+     * Cancel 에 고객번호, 원 결제의 토스 paymentKey(ALCO_TRAN_ID), 나이스 충전 승인번호(ALCO_CHRG_APRVL_NO)를 채워 돌려준다. 없으면 null.
+     */
+    PEAAutoChargeReq.Cancel selectAutoChrgCancelTargetInfo(PEAAutoChargeReq.CancelRanNum reqVO);
+
+    /**
+     * 난수 결제KEY 테이블(AP_AUTO_CHRG_REQN_HIS)의 결제 결과(토스 결제키/나이스 승인번호/실충전금액/RESP_CD/RESP_MSG) 갱신. 새 행을 쌓지 않고 stlmKey + 거래유형(적립 10 / 사용취소 40) 행만 갱신하며,
+     * 결과(RESP_CD)가 이미 기록된 건은 갱신하지 않는다(같은 키로 결과를 두 번 쓰지 못하게). 갱신된 row 수를 반환한다.
+     */
+    int updateAutoChrgReqnHis(PEAAutoChrgReqnHisVO reqnHisVO);
 
     /** 고객별 등록된 충전계좌 중 최대 ACNT_SEQ 조회. 등록된 계좌가 없으면 집계값이 NULL이 되어 MyBatis가 맵 자체를 null로 반환한다. */
     Map<String, Object> selectMaxAcntSeq(String mcustNo);

@@ -38,6 +38,7 @@
 | 19 | | BANK_ACNT_NM | 은행계좌이름 | VARCHAR2(20 BYTE) | Y | `insertAutoChrgHis` 코드에 반영 완료 |
 | 20 | | TRAN_TYPE_GBCD | 거래유형구분코드 | VARCHAR2(2 BYTE) | Y | 적립(10)/적립취소(20). 2026-09-30 컬럼 추가 확인 |
 | 21 | FK | REQ_SEQ | 예약충전신청SEQ | NUMBER | Y | `AP_CUST_RSV_CHRG_REQ_DTL.REQ_SEQ` 참조 추정. 2026-09-30 컬럼 추가 확인 |
+| 22 | | APRVL_LEDG_NO | 승인원장번호 | VARCHAR2(18 BYTE) | Y | 2026-10-28 추가. 나이스 충전/취소 호출 keyMap 의 승인원장번호를 이력 저장 때 같이 저장. 충전내역 조회(`selectChrgPntHisList`)에서 원장(`PE_TRAN_LEDG_DTL.APRVL_LEDG_NO`)과 조인해 계좌 노출 |
 
 ---
 
@@ -67,6 +68,7 @@ CREATE TABLE AP_CUST_PNT_AUTO_CHRG_HIS (
     BANK_ACNT_NM        VARCHAR2(20)   NULL,      -- 은행계좌이름
     TRAN_TYPE_GBCD      VARCHAR2(2)    NULL,      -- 거래유형구분코드 (10=적립, 20=적립취소)
     REQ_SEQ             NUMBER         NULL,      -- 예약충전신청SEQ
+    APRVL_LEDG_NO       VARCHAR2(18)   NULL,      -- 승인원장번호 (나이스 keyMap, 2026-10-28 추가)
     CONSTRAINT PK_AP_CUST_PNT_AUTO_CHRG_HIS PRIMARY KEY (LOG_ID)
 );
 

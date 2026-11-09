@@ -1,0 +1,349 @@
+package hmmbl.pe.peb.service.impl;
+
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import hmmbl.pe.pea.service.dao.PEAAutoChargeDAO;
+import hmmbl.pe.pea.vo.PEAAutoChargeVO;
+import hmmbl.pe.peb.service.PEBChargeAuthPushSender;
+import hmmbl.pe.peb.service.PEBChargeAuthService;
+import hmmbl.pe.peb.service.dao.PEBChargeAuthDAO;
+import hmmbl.pe.peb.vo.PEBChargeAuthReq;
+import hmmbl.pe.peb.vo.PEBChargeAuthResVO;
+import lombok.RequiredArgsConstructor;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataAccessException;
+import org.springframework.data.redis.RedisConnectionFailureException;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.stereotype.Service;
+
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * 충전 인증(앱 푸시 / QR) 서비스 구현.
+ *
+ * <p><b>동작 방식</b>
+ * <ol>
+ *   <li>[충전하기] → {@link #requestAuthPush}: DB 시각을 "인증 시작 시각"으로 잡아 인증 요청을 Redis({@link StringRedisTemplate})에
+ *       저장하고, 앱 푸시를 보낸다({@link PEBChargeAuthPushSender}).</li>
+ *   <li>화면 폴링 → {@link #getAuthStatus}: 인증 시작 시각부터 유효시간(3분) 안에 이 고객의 간편인증 이력(CU_SIMP_CERT_HIS)이
+ *       한 건이라도 쌓였으면 인증 완료로 본다. (그 테이블은 성공 여부와 상관없이 row가 들어가지만, 여기서는 row 존재 = 성공으로 취급)</li>
+ * </ol>
+ *
+ * <p><b>안전장치</b>
+ * <ul>
+ *   <li>조회는 반드시 이 요청의 고객번호로 한정한다. (다른 고객의 인증 row가 내 인증 완료로 잡히지 않게)</li>
+ *   <li>기준 시각은 WAS 가 아니라 DB 시각이다. REG_DTM 도 DB 가 찍은 값이라 같은 시계끼리 비교된다.</li>
+ *   <li>인증 요청은 Redis TTL 로 알아서 지워진다. (유효시간 + 여유 60초)</li>
+ * </ul>
+ */
+@Service
+@RequiredArgsConstructor
+public class PEBChargeAuthServiceImpl implements PEBChargeAuthService {
+
+    private static final Logger logger = LoggerFactory.getLogger(PEBChargeAuthServiceImpl.class);
+
+    public static final String STATUS_PENDING = "PENDING";
+    public static final String STATUS_APPROVED = "APPROVED";
+    public static final String STATUS_EXPIRED = "EXPIRED";
+
+    // 인증 유효시간(초). 화면 타이머와 간편인증 이력 조회 구간이 같은 값을 쓴다. (요청으로 바꿀 수 없고 서버에서만 정한다)
+    static final int VALID_SEC = 180;
+
+    // 유효시간이 지난 뒤에도 인증 요청을 잠깐 남겨 둬서, 늦게 도착한 폴링에 "만료"라고 답할 수 있게 한다.
+    static final int KEEP_AFTER_EXPIRE_SEC = 60;
+    // 인증이 완료된 뒤 상태를 남겨 두는 시간 (완료 후 폴링/재확인이 같은 답을 받도록)
+    static final int KEEP_AFTER_APPROVED_SEC = 300;
+
+    // 임시 확인 TODO 간편인증 이력(CU_SIMP_CERT_HIS) 조회 조건. 사진 속 예시 값을 그대로 썼다. 충전하기 전용 코드가 따로 있으면 교체.
+    static final String CERT_PURPSE_GBCD = "32";   // 자동충전_본인인증
+    static final String CERT_TYPE_GBCD = "04";     // 간편인증
+
+    // 임시 확인 TODO 앱이 인증 화면을 여는 실제 딥링크 형식으로 교체
+    private static final String DEEP_LINK_PREFIX = "hpoint://charge-auth?authId=";
+
+    private static final DateTimeFormatter PUSH_DATE_FORMAT = DateTimeFormatter.ofPattern("yyyy.MM.dd");
+
+    // Redis 에 JSON 으로 저장되는 인증 요청(Map)의 키: mcustNo, chrgAmt, acntSeq, dbStartDtm(인증 시작 DB 시각, yyyyMMddHHmmss),
+    // createdAtMillis(인증 시작 WAS 시각 - 남은 시간/만료 계산용), status, approvedCertSeq, testApproved([테스트용] 앱 인증 없이 승인)
+
+    // 인증 요청/쓴 인증 row 표시를 잠깐 저장하는 Redis
+    private final StringRedisTemplate redisTemplate;
+    private final PEBChargeAuthPushSender pushSender;
+    private final PEBChargeAuthDAO dao;
+    // 연동계좌(은행명/계좌번호) 조회용. 푸시 문구에 쓸 계좌 정보를 요청값이 아니라 DB 에서 가져온다.
+    private final PEAAutoChargeDAO peaAutoChargeDAO;
+
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
+    /** 현재 시각(밀리초). 테스트에서 시간을 흘려보내려고 오버라이드할 수 있게 분리했다. */
+    protected long nowMillis() {
+        return System.currentTimeMillis();
+    }
+
+    @Override
+    public PEBChargeAuthResVO.Push requestAuthPush(PEBChargeAuthReq.AuthPush reqVO) throws Exception {
+        if (reqVO == null || reqVO.getMcustNo() == null || reqVO.getMcustNo().isEmpty()) {
+            throw new IllegalArgumentException("고객번호는 필수입니다.");
+        }
+        if (reqVO.getChrgAmt() == null || reqVO.getChrgAmt() <= 0) {
+            throw new IllegalArgumentException("충전 금액은 0보다 커야 합니다.");
+        }
+
+        if (reqVO.getAcntSeq() == null) {
+            throw new IllegalArgumentException("연동계좌 순번은 필수입니다.");
+        }
+
+        // 계좌 정보는 화면이 보낸 값이 아니라 이 고객의 충전계좌에서 찾는다. (남의 계좌/없는 계좌로 요청하면 여기서 막힌다)
+        PEAAutoChargeVO chargeAccount = findChargeAccount(reqVO.getMcustNo(), reqVO.getAcntSeq());
+
+        long now = nowMillis();
+
+        Map<String, Object> map = new HashMap<>();
+        map.put("mcustNo", reqVO.getMcustNo());
+        map.put("chrgAmt", reqVO.getChrgAmt());
+        map.put("acntSeq", reqVO.getAcntSeq());
+        map.put("dbStartDtm", dao.selectDbNow());
+        map.put("createdAtMillis", now);
+        map.put("status", STATUS_PENDING);
+
+        // Redis 에 저장하고 인증 요청번호를 받는다. (요청번호는 redisInsertAuth 가 만든다)
+        String authId = redisInsertAuth(map);
+
+        String pushMessage = buildPushMessage(chargeAccount, reqVO.getChrgAmt(), now);
+        String deepLink = DEEP_LINK_PREFIX + authId;
+
+        // 푸시가 실패해도 QR 로 인증할 수 있으니 요청 자체는 실패시키지 않고, 결과만 알려준다.
+        String pushYn = "Y";
+        try {
+            pushSender.send(reqVO.getMcustNo(), authId, pushMessage, deepLink);
+        } catch (Exception e) {
+            pushYn = "N";
+            logger.warn("충전 인증 앱 푸시 발송 실패 - mcustNo: {}, authId: {}", reqVO.getMcustNo(), authId, e);
+        }
+
+        PEBChargeAuthResVO.Push resVO = new PEBChargeAuthResVO.Push();
+        resVO.setAuthId(authId);
+        resVO.setStatus(STATUS_PENDING);
+        resVO.setRemainSec(VALID_SEC);
+        resVO.setPushYn(pushYn);
+        resVO.setPushMessage(pushMessage);
+        resVO.setQrValue(deepLink);
+        return resVO;
+    }
+
+    @Override
+    public PEBChargeAuthResVO.Status getAuthStatus(String authId) throws Exception {
+        Map<String, Object> map = getAuthMap(authId);
+
+        if (!STATUS_APPROVED.equals(map.get("status")) && isAuthCompleted(authId, map)) {
+            map.put("status", STATUS_APPROVED);
+            redisUpdateAuth(authId, map, KEEP_AFTER_APPROVED_SEC);
+            logger.info("충전 인증 완료 - mcustNo: {}, authId: {}, simpCertReqnSeq: {}", map.get("mcustNo"), authId, map.get("approvedCertSeq"));
+        }
+
+        return toStatus(authId, map, nowMillis());
+    }
+
+    @Override
+    public PEBChargeAuthResVO.Status approveAuthForTest(String authId) throws Exception {
+        Map<String, Object> map = getAuthMap(authId);
+        long now = nowMillis();
+
+        if (!STATUS_APPROVED.equals(map.get("status"))) {
+            if (isExpired(map, now)) {
+                throw new IllegalStateException("인증 시간이 지난 요청은 승인할 수 없습니다.");
+            }
+            map.put("testApproved", true);
+            map.put("status", STATUS_APPROVED);
+            redisUpdateAuth(authId, map, KEEP_AFTER_APPROVED_SEC);
+            logger.info("[테스트 승인] authId: {}", authId);
+        }
+
+        return toStatus(authId, map, now);
+    }
+
+    // 인증 완료 여부: 테스트 승인이거나, 인증 시작 이후 이 고객의 간편인증 이력이 한 건이라도 있으면 완료.
+    // (인증 row 에는 어느 충전 요청의 인증인지가 없어서, 같은 고객이 동시에 건 요청은 인증 1번으로 모두 완료될 수 있다. 알고 감수하는 부분)
+    private boolean isAuthCompleted(String authId, Map<String, Object> map) {
+        if (Boolean.TRUE.equals(map.get("testApproved"))) {
+            return true;
+        }
+
+        List<Map<String, Object>> certRows = dao.selectSimpCertList(
+                (String) map.get("mcustNo"), (String) map.get("dbStartDtm"), VALID_SEC, CERT_PURPSE_GBCD, CERT_TYPE_GBCD);
+
+        if (certRows.isEmpty()) {
+            return false;
+        }
+
+        // 로그용으로 가장 오래된 이력의 번호를 적어 둔다 (Oracle NUMBER 는 BigDecimal 등으로 오기 때문에 Number 로 받는다. 키는 컬럼명 그대로 대문자)
+        map.put("approvedCertSeq", ((Number) certRows.get(0).get("SIMP_CERT_REQN_SEQ")).longValue());
+        return true;
+    }
+
+    private PEBChargeAuthResVO.Status toStatus(String authId, Map<String, Object> map, long now) {
+        PEBChargeAuthResVO.Status resVO = new PEBChargeAuthResVO.Status();
+        resVO.setAuthId(authId);
+
+        if (STATUS_APPROVED.equals(map.get("status"))) {
+            resVO.setStatus(STATUS_APPROVED);
+            resVO.setRemainSec(0);
+        } else if (isExpired(map, now)) {
+            resVO.setStatus(STATUS_EXPIRED);
+            resVO.setRemainSec(0);
+        } else {
+            long remainMillis = longOf(map, "createdAtMillis") + VALID_SEC * 1000L - now;
+            resVO.setStatus(STATUS_PENDING);
+            // 올림해서 "0초 남았는데 아직 PENDING"인 모순을 피한다.
+            resVO.setRemainSec((int) ((remainMillis + 999L) / 1000L));
+        }
+        return resVO;
+    }
+
+    private boolean isExpired(Map<String, Object> map, long now) {
+        return now - longOf(map, "createdAtMillis") >= VALID_SEC * 1000L;
+    }
+
+    // JSON 에서 읽은 숫자는 Integer/Long 중 무엇으로 올지 정해져 있지 않아서 Number 로 받아 변환한다.
+    private long longOf(Map<String, Object> map, String key) {
+        return ((Number) map.get(key)).longValue();
+    }
+
+    // ── Redis 저장/조회 (회사 CUALoginCertServiceImpl 의 redisInsert / redisSelect 와 같은 구조) ──
+
+    /**
+     * 인증 요청을 Redis 에 저장하고 인증 요청번호(redisKey)를 돌려준다. (기존 redisInsert 와 같은 구조에서 암호화만 뺀 것)
+     * redisKey 는 UUID 이고, 실제 Redis 키는 "{redisKey}:event:authpush" 다. 값은 JSON 문자열 그대로 저장한다.
+     * 화면에는 redisKey 만 내려가고(authId), 이후 폴링은 이 값으로 조회한다.
+     */
+    public String redisInsertAuth(Map map) throws Exception {
+
+        String redisKey = UUID.randomUUID().toString();
+
+        // map.toString() 대신 JSON 으로 저장한다. (나중에 다시 객체로 읽어야 하고, Map.toString() 은 파싱할 수 없어서)
+        String object = objectMapper.writeValueAsString(map);
+
+        String key = String.format("%s:event:authpush", redisKey);
+
+        try {
+
+            // 값과 만료를 "지금부터 N초 뒤"(상대 시간)로 한 번에 저장한다.
+            // expireAt(절대 시각)은 WAS 시계로 계산한 시각을 Redis 시계로 비교해서, 두 서버 시계가 어긋나면 그만큼 일찍/늦게 지워진다.
+            redisTemplate.opsForValue().set(key, object, VALID_SEC + KEEP_AFTER_EXPIRE_SEC, TimeUnit.SECONDS);
+
+        } catch (RedisConnectionFailureException e) {
+            // 회사 코드는 printStackTrace 만 하고 redisKey 를 그대로 돌려주지만, 여기서는 그러면 Redis 가 죽어도 화면이 성공으로 알고
+            // 이후 폴링이 "없는 인증"으로 끝나서, 로그를 남기고 다시 던진다. (회사와 똑같이 하려면 throw e 를 e.printStackTrace() 로)
+            logger.error("충전 인증 Redis 저장 실패(연결 오류)", e);
+            throw e;
+        } catch (DataAccessException e) {
+            logger.error("충전 인증 Redis 저장 실패", e);
+            throw e;
+        }
+
+        return redisKey;
+    }
+
+    /** 이미 저장된 인증 요청(redisKey)의 값을 바꾸고 만료 시간을 다시 잡는다. (인증 완료 상태로 바꿀 때) */
+    public void redisUpdateAuth(String redisKey, Map map, int ttlSec) throws Exception {
+
+        String object = objectMapper.writeValueAsString(map);
+
+        String key = String.format("%s:event:authpush", redisKey);
+
+        try {
+
+            redisTemplate.opsForValue().set(key, object, ttlSec, TimeUnit.SECONDS);
+
+        } catch (RedisConnectionFailureException e) {
+            logger.error("충전 인증 Redis 갱신 실패(연결 오류)", e);
+            throw e;
+        } catch (DataAccessException e) {
+            logger.error("충전 인증 Redis 갱신 실패", e);
+            throw e;
+        }
+    }
+
+    /**
+     * 인증 요청(redisKey)을 Redis 에서 읽어 JSON 문자열로 돌려준다. (기존 redisSelect 와 같은 구조)
+     * 회사 redisSelect 는 읽은 뒤 키를 지우지만, 여기서는 폴링으로 여러 번 읽어야 해서 지우지 않는다. (만료는 TTL 이 처리)
+     */
+    public String redisSelectAuth(String redisKey) throws Exception {
+
+        String object = "";
+
+        String key = String.format("%s:event:authpush", redisKey);
+
+        try {
+
+            object = redisTemplate.opsForValue().get(key);
+
+            if (object == null) {
+                throw new IllegalStateException("존재하지 않거나 이미 지난 인증 요청입니다. 다시 시도해주세요.");
+            }
+
+        } catch (RedisConnectionFailureException e) {
+            logger.error("충전 인증 Redis 조회 실패(연결 오류)", e);
+            throw e;
+        } catch (DataAccessException e) {
+            logger.error("충전 인증 Redis 조회 실패", e);
+            throw e;
+        }
+
+        return object;
+    }
+
+    // 폴링마다 쓰는 조회: Redis 에서 읽은 JSON 을 Map 으로 바꾼다.
+    private Map<String, Object> getAuthMap(String authId) throws Exception {
+        if (authId == null || authId.isEmpty()) {
+            throw new IllegalArgumentException("인증 요청번호는 필수입니다.");
+        }
+
+        return objectMapper.readValue(redisSelectAuth(authId), new TypeReference<Map<String, Object>>() { });
+    }
+
+    // 이 고객의 충전계좌 1건 조회. 없으면(남의 계좌, 삭제된 계좌 포함) 예외.
+    private PEAAutoChargeVO findChargeAccount(String mcustNo, Integer acntSeq) {
+        PEAAutoChargeVO filter = new PEAAutoChargeVO();
+        filter.setMcustNo(mcustNo);
+        filter.setAcntSeq(acntSeq);
+
+        List<PEAAutoChargeVO> accounts = peaAutoChargeDAO.selectChrgAcntList(filter);
+        if (accounts == null || accounts.isEmpty()) {
+            throw new IllegalStateException("등록된 충전계좌가 없습니다. acntSeq: " + acntSeq);
+        }
+        return accounts.get(0);
+    }
+
+    // 설계도의 앱 푸시 문구: "충전을 위한 인증 요청이 도착했어요. {YYYY.MM.DD}에 등록하신 {우리 ****7392} 계좌에서 {N}원을 충전합니다."
+    private String buildPushMessage(PEAAutoChargeVO chargeAccount, int chargeAmount, long now) {
+        // 설계도 푸시 문구는 은행명을 "우리"처럼 줄여서 쓴다. "우리은행"으로 저장돼 있으면 뒤의 "은행"을 뗀다. (은행명이 없으면 생략)
+        String bankName = isBlank(chargeAccount.getBankAcntNm()) ? "" : stripBankSuffix(chargeAccount.getBankAcntNm()) + " ";
+        String acntNo = chargeAccount.getAcntNo();
+        String acntNoLast4 = acntNo == null || acntNo.length() < 4 ? "" : acntNo.substring(acntNo.length() - 4);
+        // 임시 확인 TODO 설계도는 "계좌를 등록한 날짜"인데 등록일시(REG_DTM)를 내려받지 않고 오늘 날짜를 쓴다.
+        String registeredDate = PUSH_DATE_FORMAT.format(Instant.ofEpochMilli(now).atZone(ZoneId.systemDefault()));
+
+        return String.format(Locale.KOREA,
+                "충전을 위한 인증 요청이 도착했어요. %s에 등록하신 %s****%s 계좌에서 %,d원을 충전합니다.",
+                registeredDate, bankName, acntNoLast4, chargeAmount);
+    }
+
+    private String stripBankSuffix(String bankName) {
+        String trimmed = bankName.trim();
+        return trimmed.length() > 2 && trimmed.endsWith("은행") ? trimmed.substring(0, trimmed.length() - 2) : trimmed;
+    }
+
+    private boolean isBlank(String value) {
+        return value == null || value.trim().isEmpty();
+    }
+}

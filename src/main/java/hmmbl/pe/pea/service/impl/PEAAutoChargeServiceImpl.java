@@ -11,6 +11,7 @@ import hmmbl.pe.pea.vo.PEAAutoChargeReq;
 import hmmbl.pe.pea.vo.PEAAutoChargeResVO;
 import hmmbl.pe.pea.vo.PEAAutoChargeVO;
 import hmmbl.pe.pea.vo.PEAAutoChrgReqDtlVO;
+import hmmbl.pe.pea.vo.PEAAutoChrgReqnHisVO;
 import hmmbl.pe.pea.vo.PEAPntAutoChrgHisVO;
 import hmmbl.pe.pea.vo.PEAPntInfVO;
 import hmmbl.pe.pea.vo.PEAPntPriorityVO;
@@ -57,6 +58,19 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
 
     private static final String TOSS_SECRET_KEY_ENV = "TOSS_SECRET_KEY";
     private static final String POS_ORDER_ID_PREFIX = "POS_"; // autoChargePos 의 토스 orderId = POS_ + 결제KEY
+
+    // 난수 결제KEY 테이블(AP_AUTO_CHRG_REQN_HIS) 응답코드. 성공은 0000, 실패는 던진 예외의 코드(AutoChargeException.errCd)를 그대로 쓴다.
+    private static final String RESP_CD_SUCCESS = "0000";
+    private static final String RESP_CD_FAIL_DEFAULT = "9999"; // 코드가 없는 예외(검증 실패 등)일 때
+
+    // 토스 빌링키 발급 이력(성공/실패)에 남기는 값
+    private static final String BILLING_KEY_ISSUE_SUCCESS_MSG = "빌링키 발급 성공"; // 성공 시 RESP_MSG
+    private static final String CERT_APRVL_GBCD_TOSS = "05";                      // CERT_APRVL_GBCD (공통코드 CERT_APRVL_GBCD 참고)
+    // 난수 결제KEY 테이블 컬럼 크기(BYTE). 한글은 UTF-8 3바이트라 글자 수가 아니라 바이트로 잘라야 한다.
+    // 난수 테이블은 응답코드/응답메시지만 갱신한다 (그래서 이 둘만 바이트 기준으로 자른다).
+    private static final int REQN_RESP_CD_BYTES = 200;
+    private static final int REQN_RESP_MSG_BYTES = 510;
+    private static final int HIS_ERR_MSG_BYTES = 300; // AP_CUST_PNT_AUTO_CHRG_HIS.ERR_MSG_CNTN
     //TOSS_SECRET_KEY=test_sk_eqRGgYO1r5jywQJZqn518QnN2Eya
 //    TOSS_SECRET_KEY=test_sk_DpexMgkW36oknkdeNL6BVGbR5ozO
 
@@ -73,6 +87,9 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
     // AP_CUST_PNT_AUTO_CHRG_HIS.TRAN_TYPE_GBCD (2026-09-30 컬럼 추가) - 충전/취소 이력 구분용
     private static final String TRAN_TYPE_CHRG        = "10"; // 거래유형구분코드: 적립(충전)
     private static final String TRAN_TYPE_CHRG_CANCEL = "20"; // 거래유형구분코드: 적립취소(충전취소)
+    private static final String TRAN_TYPE_USE_CANCEL  = "40"; // 거래유형구분코드: 사용취소 (난수 테이블 POS 사용취소 행. 10/20/40 모두 AP_AUTO_CHRG_REQN_HIS 기준)
+    static final String KEY_APRVL_LEDG_NO = "aprvlLedgNo"; // 나이스 keyMap/hisParams 의 승인원장번호 키 (AP_CUST_PNT_AUTO_CHRG_HIS.APRVL_LEDG_NO, VARCHAR2(18))
+    private static final String POS_CANCEL_REASON_DEFAULT = "POS 사용취소";
 
     // 문서(공통코드.md, RSV_CHRG_PRD_GBCD - 실컬럼명은 RSV_CHRG_PRID_GBCD) 참조
     // 2026-09 실제 데이터 확인 결과 01=매주, 02=매월로 확인됨 (기존 문서엔 반대로 잘못 적혀있었음, 정정)
@@ -98,7 +115,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         PayMethod payMethod = PayMethod.of(reqVO.getPayMethod());
         logger.debug("issueBillingKey payMethod: {}", payMethod);
 
-        String secretKey = System.getenv(TOSS_SECRET_KEY_ENV);
+        String secretKey = getTossSecretKey();
         if (secretKey == null || secretKey.isEmpty()) {
             throw new IllegalStateException("토스 시크릿키 환경변수(" + TOSS_SECRET_KEY_ENV + ")가 설정되지 않았습니다.");
         }
@@ -112,6 +129,8 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         int statusCode = (Integer) tossRes.get("statusCode");
         if (statusCode < 200 || statusCode >= 300) {
             logger.error("토스 빌링키 발급 실패 - status: {}, body: {}", statusCode, tossRes);
+            // Exception 을 던지기 전에 토스 실패 이력을 남긴다. (토스 에러객체: code / message)
+            saveTossBillingKeyHis(buildBillingKeyFailHis(reqVO.getMcustNo(), tossRes));
             throw new IllegalStateException("토스 빌링키 발급에 실패했습니다.");
         }
 
@@ -128,6 +147,9 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         String bankGbcd = (String) transfer.get("bankCode");
         String bankAcntNm = (String) transfer.get("bankName");
         String acntNo = (String) transfer.get("bankAccountNumber");
+
+        // 빌링키 발급 성공 이력. (billingKey 는 이력에 넣지 않는다)
+        saveTossBillingKeyHis(buildBillingKeyOkHis(reqVO.getMcustNo(), statusCode, bankGbcd));
 
         // 고칠 부분
         Map<String, Object> maxAcntSeqMap = peaAutoChargeDAO.selectMaxAcntSeq(reqVO.getMcustNo());
@@ -149,15 +171,69 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         acntMap.put("chgpIp", request.getRemoteAddr());
         peaAutoChargeDAO.insertChrgAcnt(acntMap);
 
-        // 새로 발급한 계좌를 자동충전 신청내역의 1순위로 자동 등록한다.
+        // 자동충전 화면에서 등록한 경우: 새로 발급한 계좌를 자동충전 신청내역의 1순위로 자동 등록한다.
         // 이미 1순위에 다른 계좌가 있으면 그 계좌를 2순위로 밀어내고(기존 2순위는 버림) 새 계좌를 1순위에 넣는다.
-        registerNewAcntAsAutoChrgPriority1(reqVO.getMcustNo(), acntSeq, request.getRemoteAddr());
+        // 예약충전 화면에서 등록한 경우(rsvChrgYn=Y): 자동충전 1/2순위는 건드리지 않고 계좌만 등록한다.
+        if ("Y".equals(reqVO.getRsvChrgYn())) {
+            logger.debug("issueBillingKey - 예약충전 화면 등록이라 자동충전 순위 변경 생략, acntSeq: {}", acntSeq);
+        } else {
+            registerNewAcntAsAutoChrgPriority1(reqVO.getMcustNo(), acntSeq, request.getRemoteAddr());
+        }
 
         PEAAutoChargeResVO resVO = new PEAAutoChargeResVO();
         resVO.setMcustNo(reqVO.getMcustNo());
 
         logger.debug("issueBillingKey end");
         return resVO;
+    }
+
+    // ===== 토스 빌링키 발급 이력 (성공/실패) =====
+    // 이력 컬럼 값 규칙:
+    //   RESP_CD            : 성공 = 토스 응답의 statusCode / 실패 = 토스 에러객체의 code     (billingKey 를 넣으면 안 된다)
+    //   RESP_MSG           : 성공 = '빌링키 발급 성공'  / 실패 = 토스 에러객체의 message
+    //   ACNT_TRSF_BANK_CD  : 성공 = 토스 응답의 bankCode (실패 시에는 없음)
+    //   CERT_APRVL_GBCD    : '05' (공통코드 CERT_APRVL_GBCD)
+    // 토스 에러객체: https://docs.tosspayments.com/reference/using-api/req-res (에러 객체)
+
+    /** 빌링키 발급 성공 이력 값. */
+    private Map<String, Object> buildBillingKeyOkHis(String mcustNo, int statusCode, String bankCode) {
+        Map<String, Object> hisMap = new HashMap<>();
+        hisMap.put("mcustNo", mcustNo);
+        hisMap.put("respCd", String.valueOf(statusCode));
+        hisMap.put("respMsg", BILLING_KEY_ISSUE_SUCCESS_MSG);
+        hisMap.put("acntTrsfBankCd", bankCode);
+        hisMap.put("certAprvlGbcd", CERT_APRVL_GBCD_TOSS);
+        return hisMap;
+    }
+
+    /** 빌링키 발급 실패 이력 값. 토스 에러객체의 code / message 를 쓴다. (code 가 없으면 HTTP 상태코드) */
+    private Map<String, Object> buildBillingKeyFailHis(String mcustNo, JSONObject tossErrorRes) {
+        String errCode = (String) tossErrorRes.get("code");
+        String errMessage = (String) tossErrorRes.get("message");
+
+        Map<String, Object> hisMap = new HashMap<>();
+        hisMap.put("mcustNo", mcustNo);
+        hisMap.put("respCd", hasText(errCode) ? errCode : String.valueOf(tossErrorRes.get("statusCode")));
+        hisMap.put("respMsg", errMessage);
+        hisMap.put("acntTrsfBankCd", null);
+        hisMap.put("certAprvlGbcd", CERT_APRVL_GBCD_TOSS);
+        return hisMap;
+    }
+
+    /**
+     * 토스 빌링키 발급 이력 적재 자리(껍데기). 실제 INSERT 는 회사 프로젝트에서 채운다.
+     * 이력 적재가 실패해도 원래 흐름(성공 처리 / 실패 예외)을 바꾸지 않도록 예외를 삼키고 로그만 남긴다.
+     * package-private: 단위테스트에서 오버라이드해서 이력 값을 확인한다.
+     */
+    void saveTossBillingKeyHis(Map<String, Object> hisMap) {
+        try {
+            // TODO(회사) 여기서 토스 빌링키 발급 이력 테이블에 INSERT (hisMap: mcustNo, respCd, respMsg, acntTrsfBankCd, certAprvlGbcd)
+            //   - RESP_CD / RESP_MSG / ACNT_TRSF_BANK_CD / CERT_APRVL_GBCD 컬럼 값은 위 규칙대로 hisMap 에 이미 들어 있다.
+            //   - 컬럼 길이를 넘을 수 있는 respMsg 는 truncateBytes 로 자를 것 (컬럼 길이는 회사 테이블 기준).
+            logger.info("[토스 빌링키 발급 이력 적재 자리] {}", hisMap);
+        } catch (Exception e) {
+            logger.error("토스 빌링키 발급 이력 적재 실패 - {}", hisMap, e);
+        }
     }
 
     /**
@@ -208,9 +284,21 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
                 existing.getPty1AcntSeq(), newAcntSeq, reqDtlVO.getPty2AcntSeq());
     }
 
-    /** 자동충전 결제 요청. */
+    /**
+     * 자동충전 결제 요청. 난수 결제KEY(POS) 요청(reqVO.stlmKey 있음)이면 결제 결과를 난수 테이블에도 갱신한다:
+     * 토스 승인 직후 결제키 → 최종 성공(0000)/실패(예외 코드). 실패는 어느 단계에서 났든 여기서 한 번에 기록한다.
+     */
     @Override
     public PEAAutoChargeResVO requestAutoCharge(PEAAutoChargeReq.Charge reqVO) throws Exception {
+        try {
+            return processAutoCharge(reqVO);
+        } catch (Exception e) {
+            updateReqnHisFail(reqVO, e);
+            throw e;
+        }
+    }
+
+    private PEAAutoChargeResVO processAutoCharge(PEAAutoChargeReq.Charge reqVO) throws Exception {
         logger.debug("requestAutoCharge start");
 
         // 결제수단은 항상 자동충전용 빌링(PayMethod.BILL_AUTO)이라 요청으로 받지 않는다.
@@ -266,8 +354,14 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         hisParams.put("orderId", orderId);
         hisParams.put("realChrgAmt", realChrgAmt);
 
-        boolean niceSuccess = requestNiceCharge(reqVO.getMcustNo(), realChrgAmt);
-        if (!niceSuccess) {
+        // 토스 승인 직후 결제키를 난수 테이블에 먼저 남긴다 - 나이스 단계에서 장애가 나도 토스 결제를 추적할 수 있게
+        updateReqnHisToss(reqVO, paymentKey);
+
+        // 나이스가 응답으로 돌려주는 키(승인원장번호 등)를 keyMap 에 담아 오면 hisParams 로 옮겨 이력 저장 때 같이 남긴다.
+        Map<String, Object> keyMap = new HashMap<>();
+        String niceAprvlNo = requestNiceCharge(reqVO.getMcustNo(), realChrgAmt, keyMap);
+        hisParams.put(KEY_APRVL_LEDG_NO, keyMap.get(KEY_APRVL_LEDG_NO));
+        if (!hasText(niceAprvlNo)) {
             String errMsg = "NICE 포인트 충전 실패";
             try {
                 requestTossPaymentCancel(paymentKey, "NICE 포인트 충전 실패로 인한 자동 취소");
@@ -279,11 +373,12 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
             hisParams.put("errCd", "NICE_FAIL");
             hisParams.put("errMsgCntn", errMsg);
             insertAutoChrgHis(hisParams);
-            throw new IllegalStateException(errMsg);
+            throw new AutoChargeException("NICE_FAIL", errMsg);
         }
 
         hisParams.put("procRstGbcd", PROC_RST_SUCCESS);
         insertAutoChrgHis(hisParams);
+        updateReqnHisFinal(reqVO, niceAprvlNo, realChrgAmt);
 
         PEAAutoChargeResVO resVO = new PEAAutoChargeResVO();
         resVO.setMcustNo(billingAcnt.getMcustNo());
@@ -295,6 +390,80 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
 
         logger.debug("requestAutoCharge end");
         return resVO;
+    }
+
+    // ===== 난수 결제KEY 테이블(AP_AUTO_CHRG_REQN_HIS) 결과 갱신 - C 개발자가 이 테이블의 RESP_CD 로 결제 성공 여부를 확인한다 =====
+    // 새 행을 쌓지 않는다(취소 행/upsert 없음). 이번 호출(stlmKey)의 적립(10) 행에 결과를 남긴다.
+
+    /** 토스 승인 직후: 제휴사거래ID(토스 paymentKey)만 먼저 저장. ID 라 자르지 않는다 - 잘린 키가 저장되면 틀린 값이 된다. */
+    private void updateReqnHisToss(PEAAutoChargeReq.Charge reqVO, String paymentKey) {
+        PEAAutoChrgReqnHisVO vo = newReqnHisVO(reqVO);
+        if (vo == null) {
+            return;
+        }
+        vo.setAlcoTranId(paymentKey);
+        updateAutoChrgReqnHis(vo, "토스 결제키 저장");
+    }
+
+    /** 최종 성공: 나이스 충전 승인번호 + 실충전금액 + 응답코드 0000 + 응답메시지. 승인번호는 ID 라 자르지 않는다. */
+    private void updateReqnHisFinal(PEAAutoChargeReq.Charge reqVO, String niceAprvlNo, int realChrgAmt) {
+        PEAAutoChrgReqnHisVO vo = newReqnHisVO(reqVO);
+        if (vo == null) {
+            return;
+        }
+        vo.setAlcoChrgAprvlNo(niceAprvlNo);
+        vo.setRealChrgAmt(realChrgAmt);
+        vo.setRespCd(RESP_CD_SUCCESS);
+        vo.setRespMsg("자동충전 결제 완료");
+        updateAutoChrgReqnHis(vo, "최종 성공 저장");
+    }
+
+    /** 최종 실패: 응답코드는 던진 예외의 코드(AutoChargeException.errCd), 없으면 9999. 어느 단계에서 났든 여기서 한 번에 기록한다. */
+    private void updateReqnHisFail(PEAAutoChargeReq.Charge reqVO, Exception e) {
+        PEAAutoChrgReqnHisVO vo = newReqnHisVO(reqVO);
+        if (vo == null) {
+            return;
+        }
+        String errCd = e instanceof AutoChargeException ? ((AutoChargeException) e).getErrCd() : null;
+        vo.setRespCd(truncateBytes(hasText(errCd) ? errCd : RESP_CD_FAIL_DEFAULT, REQN_RESP_CD_BYTES));
+        vo.setRespMsg(truncateBytes(e.getMessage(), REQN_RESP_MSG_BYTES));
+        updateAutoChrgReqnHis(vo, "최종 실패 저장");
+    }
+
+    /** 난수 결제KEY 요청이 아니면(stlmKey 없음) null. */
+    private PEAAutoChrgReqnHisVO newReqnHisVO(PEAAutoChargeReq.Charge reqVO) {
+        if (reqVO == null) {
+            return null;
+        }
+        return newReqnHisVO(reqVO.getStlmKey(), reqVO.getMcustNo(), TRAN_TYPE_CHRG);   // 적립(10) 행에 결과를 남긴다
+    }
+
+    /** stlmKey 가 없으면(난수 결제KEY 요청이 아니면) null. 갱신할 행은 stlmKey + 거래유형 + 고객번호로 특정한다. */
+    private PEAAutoChrgReqnHisVO newReqnHisVO(String stlmKey, String mcustNo, String tranTypeGbcd) {
+        if (!hasText(stlmKey)) {
+            return null;
+        }
+        PEAAutoChrgReqnHisVO vo = new PEAAutoChrgReqnHisVO();
+        vo.setStlmKey(stlmKey);
+        vo.setTranTypeGbcd(tranTypeGbcd);
+        vo.setMcustNo(mcustNo);
+        // 임시 확인 TODO 세션 로그인 정보(변경자ID)로 교체 필요. 현재는 임시값.
+        vo.setChgpId(mcustNo);
+        return vo;
+    }
+
+    /** 갱신 실패/0건이 이미 끝난 결제를 되돌리거나 원래 예외를 가리면 안 되므로 로그만 남긴다. */
+    private void updateAutoChrgReqnHis(PEAAutoChrgReqnHisVO vo, String label) {
+        try {
+            int updated = peaAutoChargeDAO.updateAutoChrgReqnHis(vo);
+            if (updated == 0) {
+                logger.error("난수 결제KEY 테이블 갱신 0건({}) - 이미 결과가 기록됐거나 키/고객이 다름. stlmKey: {}, mcustNo: {}",
+                        label, vo.getStlmKey(), vo.getMcustNo());
+            }
+        } catch (Exception ex) {
+            logger.error("난수 결제KEY 테이블 갱신 실패({}) - stlmKey: {}, mcustNo: {}, alcoTranId: {}, alcoChrgAprvlNo: {}, respCd: {}",
+                    label, vo.getStlmKey(), vo.getMcustNo(), vo.getAlcoTranId(), vo.getAlcoChrgAprvlNo(), vo.getRespCd(), ex);
+        }
     }
 
     /**
@@ -316,7 +485,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         PEAAutoChargeReq.Charge charge = peaAutoChargeDAO.selectAutoChrgTargetInfo(reqVO);
         if (charge == null) {
             logger.warn("자동충전 요청 정보 없음");
-            throw new IllegalStateException("자동충전 요청 정보가 없습니다.");
+            throw new IllegalStateException("자동충전 요청 정보가 없거나 이미 처리된 결제KEY입니다.");
         }
 
         CustInfoVO custInfo = peaOtcDAO.selectCustInfo(charge.getMcustNo());
@@ -326,6 +495,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         }
         charge.setCustomerEmail(custInfo.getEmailAddr());
         charge.setCustomerName(custInfo.getCustNm());
+        charge.setStlmKey(reqVO.getStlmKey());   // 이후 requestAutoCharge 가 이 키로 난수 테이블에 결과를 갱신
         charge.setOrderId(POS_ORDER_ID_PREFIX + reqVO.getStlmKey());
         logger.info("자동충전(POS) 대상 조회 - mcustNo: {}, 충전요청금액: {}", charge.getMcustNo(), charge.getChargeAmt());
 
@@ -350,7 +520,8 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
      * 자동충전 결제 이력(AP_CUST_PNT_AUTO_CHRG_HIS) 등록.
      * params 키: mcustNo, tranTypeGbcd(TRAN_TYPE_CHRG/TRAN_TYPE_CHRG_CANCEL), paymentKey, orderId,
      *            realChrgAmt(Integer, 실제 충전/취소 금액. 실패는 0), acntSeq(Integer), bankGbcd, acntNo, bankAcntNm,
-     *            procRstGbcd, errMsgCntn, errCd(선택, 없으면 실패 시 "TOSS_FAIL")
+     *            procRstGbcd, errMsgCntn, errCd(선택, 없으면 실패 시 "TOSS_FAIL"),
+     *            aprvlLedgNo(선택, 나이스 충전/취소 keyMap 에서 받은 승인원장번호. 나이스를 안 탄 건은 null)
      */
     private void insertAutoChrgHis(Map<String, Object> params) {
         String procRstGbcd = (String) params.get("procRstGbcd");
@@ -372,6 +543,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         // 계좌번호는 빌링키 발급 시점(issueBillingKey)에 저장되나, 그 이전에 등록된 계좌는 없을 수 있어 방어 처리.
         hisVO.setAcntNo(acntNo == null || acntNo.isEmpty() ? "-" : acntNo);
         hisVO.setBankAcntNm((String) params.get("bankAcntNm"));
+        hisVO.setAprvlLedgNo((String) params.get(KEY_APRVL_LEDG_NO));
         hisVO.setProcRstGbcd(procRstGbcd);
         // Oracle은 빈 문자열('')을 NULL로 취급하므로 NOT NULL 컬럼엔 플레이스홀더("-")를 사용한다.
         String errCd = (String) params.get("errCd");
@@ -379,7 +551,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
             errCd = PROC_RST_FAIL.equals(procRstGbcd) ? "TOSS_FAIL" : "-";
         }
         hisVO.setErrCd(errCd);
-        hisVO.setErrMsgCntn(errMsgCntn == null ? "-" : truncate(errMsgCntn, 300));
+        hisVO.setErrMsgCntn(errMsgCntn == null ? "-" : truncateBytes(errMsgCntn, HIS_ERR_MSG_BYTES));
         peaAutoChargeDAO.insertPntAutoChrgHis(hisVO);
     }
 
@@ -387,23 +559,91 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
      * NICE 웹소켓 포인트 충전 요청. (전문코드 0105, docs/project/나이스페이-웹소켓-충전전문.md 참고)
      * TODO 회사에서 쓰는 NICE 충전 함수로 본문 교체 예정. 현재는 미구현 스텁.
      *
-     * @return 충전 성공 여부 (true=성공, false=실패)
+     * @param keyMap 나이스 응답의 키값을 담아 돌려주는 맵. 승인원장번호는 KEY_APRVL_LEDG_NO("aprvlLedgNo")로 넣는다
+     * @return 나이스 충전 승인번호 (null/빈 값=실패)
      */
-    private boolean requestNiceCharge(String mcustNo, int chargeAmt) {
-        // TODO 회사 NICE 충전 함수로 교체 필요
-        return true;
+    String requestNiceCharge(String mcustNo, int chargeAmt, Map<String, Object> keyMap) { // 테스트에서 가로채려고 package-private
+        // TODO 회사 NICE 충전 함수로 교체 필요. 실제로는 나이스 충전 승인번호를 돌려주고, 실패면 null/빈 값.
+        String now = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss"));
+        keyMap.put(KEY_APRVL_LEDG_NO, "LEDG" + now);
+        return "NICESTUB" + now;
     }
 
-    private String truncate(String value, int maxLength) {
+    /**
+     * 컬럼 크기(BYTE)에 맞게 UTF-8 바이트 기준으로 자른다. 글자 수로 자르면 한글(3바이트)이 컬럼을 넘겨 ORA-12899 가 난다.
+     * 글자 중간에서 자르지 않는다. null 은 그대로 null.
+     */
+    static String truncateBytes(String value, int maxBytes) {
         if (value == null) {
-            return "";
+            return null;
         }
-        return value.length() > maxLength ? value.substring(0, maxLength) : value;
+        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length <= maxBytes) {
+            return value;
+        }
+        int end = maxBytes;
+        while (end > 0 && (bytes[end] & 0xC0) == 0x80) {   // 이어지는 바이트면 글자 시작까지 물러난다
+            end--;
+        }
+        return new String(bytes, 0, end, StandardCharsets.UTF_8);
     }
 
-    /** 자동충전 결제 취소 요청. */
+    /** 토스 시크릿키(환경변수). 테스트에서 바꿔 끼울 수 있게 package-private. */
+    String getTossSecretKey() {
+        return System.getenv(TOSS_SECRET_KEY_ENV);
+    }
+
+    /**
+     * POS 승인 서버(C)용 자동충전 사용취소 (서비스 일원화 버전).
+     * C 가 원 충전(10)과 같은 결제KEY 로 사용취소(40) 행을 만들어 호출 → 결제KEY 로 원 충전의 paymentKey/나이스 승인번호 조회 →
+     * cancelAutoCharge(토스 취소 → 나이스 취소) → 결과를 사용취소(40) 행에 갱신. 직접 취소 API(autoChargeCancel)는 난수 테이블을 건드리지 않는다.
+     */
+    @Override
+    public PEAAutoChargeResVO cancelAutoChargeWithRandomNum(PEAAutoChargeReq.CancelRanNum reqVO) throws Exception {
+        logger.debug("cancelAutoChargeWithRandomNum start");
+        PEAAutoChargeResVO resVO = cancelAutoCharge(selectAutoChrgCancelTargetInfo(reqVO));
+        logger.debug("cancelAutoChargeWithRandomNum end");
+        return resVO;
+    }
+
+    /**
+     * POS 사용취소 대상 조회 → Cancel 채우기. 결제KEY 만 필수(고객번호는 선택, 있으면 일치 확인).
+     * 사용취소(40) 행이 없거나 이미 처리됐거나, 원 충전(10)이 성공 건이 아니면 중단한다.
+     * Cancel.stlmKey 가 채워져야 cancelAutoCharge 가 난수 테이블을 갱신한다.
+     */
+    PEAAutoChargeReq.Cancel selectAutoChrgCancelTargetInfo(PEAAutoChargeReq.CancelRanNum reqVO) {
+        if (reqVO == null || !hasText(reqVO.getStlmKey())) {
+            throw new IllegalArgumentException("결제KEY(stlmKey)가 없습니다.");
+        }
+        PEAAutoChargeReq.Cancel cancel = peaAutoChargeDAO.selectAutoChrgCancelTargetInfo(reqVO);
+        if (cancel == null) {
+            logger.warn("취소 대상 없음 - stlmKey: {}, mcustNo: {}", reqVO.getStlmKey(), reqVO.getMcustNo());
+            throw new IllegalStateException("사용취소 요청 정보가 없거나 이미 처리됐거나, 원 충전이 성공 건이 아닙니다.");
+        }
+        if (!hasText(cancel.getPaymentKey())) {
+            throw new IllegalStateException("원 충전의 결제키가 없어 취소할 수 없습니다.");
+        }
+        cancel.setStlmKey(reqVO.getStlmKey());
+        cancel.setCancelReason(hasText(reqVO.getCancelReason()) ? reqVO.getCancelReason() : POS_CANCEL_REASON_DEFAULT);
+        cancel.setPayMethod(PayMethod.BILL_AUTO.getCode());   // 자동충전은 항상 빌링
+        return cancel;
+    }
+
+    /**
+     * 자동충전 결제 취소 요청. 포인트 충전 실패 시 토스 결제를 취소한다.
+     * 난수 결제KEY(POS) 요청이면(reqVO.stlmKey) 취소 결과를 난수 테이블의 사용취소(40) 행에 남긴다 - 직접 호출은 건드리지 않는다.
+     */
     @Override
     public PEAAutoChargeResVO cancelAutoCharge(PEAAutoChargeReq.Cancel reqVO) throws Exception {
+        try {
+            return processAutoChargeCancel(reqVO);
+        } catch (Exception e) {
+            updateReqnHisCancelFail(reqVO, e);
+            throw e;
+        }
+    }
+
+    private PEAAutoChargeResVO  processAutoChargeCancel(PEAAutoChargeReq.Cancel reqVO) throws Exception {
         logger.debug("cancelAutoCharge start");
 
         PayMethod payMethod = PayMethod.of(reqVO.getPayMethod());
@@ -444,9 +684,43 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         }
 
         // 취소 성공 건은 취소된 금액(원본 실충전금액)을 REAL_CHRG_AMT 에 남긴다 (충전/취소 구분은 TRAN_TYPE_GBCD=20)
-        hisParams.put("realChrgAmt", originalHis.getRealChrgAmt() == null ? 0 : originalHis.getRealChrgAmt());
+        int cancelAmt = originalHis.getRealChrgAmt() == null ? 0 : originalHis.getRealChrgAmt();
+
+        // 토스 취소 직후 취소 건의 transactionKey 를 난수 테이블에 먼저 남긴다 - 나이스 단계에서 장애가 나도 토스 취소를 추적할 수 있게
+        // (토스는 취소해도 paymentKey 를 새로 주지 않고 취소 건마다 transactionKey 를 준다)
+        String tossTransactionKey = extractTossCancelTransactionKey(tossCancel);
+        updateReqnHisCancelToss(reqVO, tossTransactionKey);
+
+        // 나이스 충전 승인번호가 있는 요청(POS)만 토스 취소 다음에 나이스 충전 취소를 호출한다.
+        // 직접 취소 API 는 승인번호를 안 주므로(보상 처리: 나이스 충전 자체가 실패한 건) 토스 취소만 한다.
+        String niceCancelAprvlNo = null;
+        if (hasText(reqVO.getAlcoChrgAprvlNo())) {
+            String niceErr = null;
+            Map<String, Object> keyMap = new HashMap<>();   // 나이스 취소 응답 키(취소 건의 승인원장번호). 취소 이력 저장 때 같이 남긴다
+            try {
+                niceCancelAprvlNo = requestNiceCancel(reqVO.getMcustNo(), reqVO.getAlcoChrgAprvlNo(), cancelAmt, keyMap);
+            } catch (Exception niceEx) {
+                logger.error("NICE 충전 취소 호출 오류 - mcustNo: {}, alcoChrgAprvlNo: {}", reqVO.getMcustNo(), reqVO.getAlcoChrgAprvlNo(), niceEx);
+                niceErr = niceEx.getMessage();
+            }
+            hisParams.put(KEY_APRVL_LEDG_NO, keyMap.get(KEY_APRVL_LEDG_NO));
+            if (!hasText(niceCancelAprvlNo)) {
+                // 토스는 이미 취소됐는데 나이스 취소가 실패한 상태 - 대사/수작업 확인이 필요하므로 메시지에 분명히 남긴다.
+                String errMsg = "토스 결제 취소 완료 후 NICE 포인트 충전 취소 실패" + (hasText(niceErr) ? ": " + niceErr : "");
+                logger.error("{} - mcustNo: {}, paymentKey: {}, cancelTransactionKey: {}, alcoChrgAprvlNo: {}",
+                        errMsg, reqVO.getMcustNo(), reqVO.getPaymentKey(), tossTransactionKey, reqVO.getAlcoChrgAprvlNo());
+                hisParams.put("procRstGbcd", PROC_RST_FAIL);
+                hisParams.put("errCd", "NICE_CANCEL_FAIL");
+                hisParams.put("errMsgCntn", errMsg);
+                insertAutoChrgHis(hisParams);
+                throw new AutoChargeException("NICE_CANCEL_FAIL", errMsg);
+            }
+        }
+
+        hisParams.put("realChrgAmt", cancelAmt);
         hisParams.put("procRstGbcd", PROC_RST_SUCCESS);
         insertAutoChrgHis(hisParams);
+        updateReqnHisCancelFinal(reqVO, niceCancelAprvlNo, cancelAmt);
 
         PEAAutoChargeResVO resVO = new PEAAutoChargeResVO();
         resVO.setMcustNo(reqVO.getMcustNo());
@@ -456,6 +730,77 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
 
         logger.debug("cancelAutoCharge end");
         return resVO;
+    }
+
+    /** 토스 취소 응답(cancels 배열)의 마지막 취소 건 transactionKey. 없으면 null. */
+    private String extractTossCancelTransactionKey(JSONObject tossCancel) {
+        Object cancels = tossCancel.get("cancels");
+        if (cancels instanceof JSONArray && !((JSONArray) cancels).isEmpty()) {
+            JSONArray arr = (JSONArray) cancels;
+            Object last = arr.get(arr.size() - 1);
+            if (last instanceof Map) {
+                Object txKey = ((Map<?, ?>) last).get("transactionKey");
+                if (txKey != null) {
+                    return txKey.toString();
+                }
+            }
+        }
+        logger.warn("토스 취소 응답에 transactionKey 가 없음 - paymentKey: {}", tossCancel.get("paymentKey"));
+        return null;
+    }
+
+    /**
+     * NICE 웹소켓 포인트 충전 취소 요청.
+     * TODO 회사에서 쓰는 NICE 충전 취소 함수로 본문 교체 예정. 현재는 미구현 스텁 (requestNiceCharge 와 같은 방식).
+     *
+     * @param keyMap 나이스 응답의 키값을 담아 돌려주는 맵. 취소 건의 승인원장번호는 KEY_APRVL_LEDG_NO("aprvlLedgNo")로 넣는다
+     * @return 나이스 취소 승인번호 (null/빈 값=실패)
+     */
+    String requestNiceCancel(String mcustNo, String alcoChrgAprvlNo, int cancelAmt, Map<String, Object> keyMap) { // 테스트에서 가로채려고 package-private
+        // TODO 회사 NICE 충전 취소 함수로 교체 필요. 실제로는 나이스 취소 승인번호를 돌려주고, 실패면 null/빈 값 (또는 예외).
+        String now = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss"));
+        keyMap.put(KEY_APRVL_LEDG_NO, "LCNL" + now);
+        return "NICECANCEL" + now;
+    }
+
+    // ===== 난수 결제KEY 테이블 사용취소(40) 행 결과 갱신 - 직접 취소 API(stlmKey 없음)는 아무것도 하지 않는다 =====
+
+    /** 토스 취소 직후: 취소 건의 transactionKey 만 먼저 저장(ID 라 자르지 않는다). */
+    private void updateReqnHisCancelToss(PEAAutoChargeReq.Cancel reqVO, String tossTransactionKey) {
+        PEAAutoChrgReqnHisVO vo = newReqnHisVO(reqVO.getStlmKey(), reqVO.getMcustNo(), TRAN_TYPE_USE_CANCEL);
+        if (vo == null || !hasText(tossTransactionKey)) {
+            return;
+        }
+        vo.setAlcoTranId(tossTransactionKey);
+        updateAutoChrgReqnHis(vo, "토스 취소키 저장");
+    }
+
+    /** 최종 성공: 나이스 취소 승인번호(있을 때) + 취소금액 + 응답코드 0000 + 응답메시지. */
+    private void updateReqnHisCancelFinal(PEAAutoChargeReq.Cancel reqVO, String niceCancelAprvlNo, int cancelAmt) {
+        PEAAutoChrgReqnHisVO vo = newReqnHisVO(reqVO.getStlmKey(), reqVO.getMcustNo(), TRAN_TYPE_USE_CANCEL);
+        if (vo == null) {
+            return;
+        }
+        vo.setAlcoChrgAprvlNo(niceCancelAprvlNo);
+        vo.setRealChrgAmt(cancelAmt);
+        vo.setRespCd(RESP_CD_SUCCESS);
+        vo.setRespMsg("자동충전 사용취소 완료");
+        updateAutoChrgReqnHis(vo, "취소 최종 성공 저장");
+    }
+
+    /** 최종 실패: 응답코드는 던진 예외의 코드(AutoChargeException.errCd), 없으면 9999. */
+    private void updateReqnHisCancelFail(PEAAutoChargeReq.Cancel reqVO, Exception e) {
+        if (reqVO == null) {
+            return;
+        }
+        PEAAutoChrgReqnHisVO vo = newReqnHisVO(reqVO.getStlmKey(), reqVO.getMcustNo(), TRAN_TYPE_USE_CANCEL);
+        if (vo == null) {
+            return;
+        }
+        String errCd = e instanceof AutoChargeException ? ((AutoChargeException) e).getErrCd() : null;
+        vo.setRespCd(truncateBytes(hasText(errCd) ? errCd : RESP_CD_FAIL_DEFAULT, REQN_RESP_CD_BYTES));
+        vo.setRespMsg(truncateBytes(e.getMessage(), REQN_RESP_MSG_BYTES));
+        updateAutoChrgReqnHis(vo, "취소 최종 실패 저장");
     }
 
     /** 자동충전 설정 조회. */
@@ -865,13 +1210,17 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         return peaAutoChargeDAO.selectPntPriorityList(reqVO.getMcustNo());
     }
 
-    /** 고객별 등록계좌 목록 조회. 계좌별 autoChrgUseYn / rsvChrgUseYn / deletableYn 는 쿼리에서 계산해서 내려온다. */
+    /**
+     * 고객별 등록계좌 목록 조회. 계좌별 autoChrgUseYn / rsvChrgUseYn / deletableYn 는 쿼리에서 계산해서 내려온다.
+     * 목록 구분(rsvChrgYn): Y=예약충전 계좌목록(등록된 순), N/미입력=자동충전 계좌목록(자동충전 1순위, 2순위 먼저, 나머지는 등록된 순).
+     */
     @Override
     public List<PEAAutoChargeVO> getChrgAcntList(PEAAutoChargeReq.ChrgAcntInquiry reqVO) throws Exception {
         logger.debug("getChrgAcntList start");
 
         PEAAutoChargeVO filter = new PEAAutoChargeVO();
         filter.setMcustNo(reqVO.getMcustNo());
+        filter.setRsvChrgYn(reqVO.getRsvChrgYn());
 
         List<PEAAutoChargeVO> acntList = peaAutoChargeDAO.selectChrgAcntList(filter);
         logger.debug("getChrgAcntList end - size: {}", acntList.size());
@@ -879,7 +1228,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
     }
 
     /**
-     * 충전계좌 삭제.
+     * 충전계좌 삭제. row를 지우지 않고 DEL_YN='Y'로 표시하는 논리 삭제다.
      * 자동충전(AUTO_CHRG_YN='Y') 또는 예약충전(삭제되지 않은 건)에 1/2순위로 걸려 있는 계좌는 삭제를 거부한다.
      * (사용여부 판단은 selectChrgAcntList 가 계산해 내려주는 autoChrgUseYn / rsvChrgUseYn 를 그대로 사용)
      * 삭제 후 갱신된 계좌 목록을 반환한다. (다른 unset* API 와 동일 패턴)
@@ -913,8 +1262,17 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
             throw new IllegalStateException("예약충전에 사용 중인 계좌는 삭제할 수 없습니다. 먼저 예약충전을 해제해주세요.");
         }
 
+        // 토스 빌링키부터 삭제한다. 토스 삭제가 실패하면 여기서 예외로 끝나 DB 는 그대로 남는다.
+        // (순서를 반대로 하면 DB 에서 BILL_KEY 를 NULL 로 지운 뒤 토스 삭제가 실패했을 때, 빌링키를 다시 조회할 수 없어서 토스에 살아 있는 키를 지울 방법이 없어진다)
+        deleteTossBillingKey(target);
+
+        // 임시 확인 TODO 세션 로그인 정보로 교체 필요. 현재는 다른 변경 로직과 같이 고객번호를 변경자ID로 쓴다.
+        // 변경자IP는 이 메서드가 HttpServletRequest 를 받지 않아 넘기지 않는다 - 매퍼가 기존 값을 그대로 유지한다.
+        filter.setChgpId(reqVO.getMcustNo());
+
+        // 논리 삭제(DEL_YN='Y') + 빌링키 제거(BILL_KEY=NULL)
         int deleted = peaAutoChargeDAO.deleteChrgAcnt(filter);
-        logger.debug("deleteChrgAcnt end - deleted: {}", deleted);
+        logger.debug("deleteChrgAcnt end - deleted(DEL_YN 처리한 row 수): {}", deleted);
 
         // 갱신된 목록 반환
         PEAAutoChargeVO listFilter = new PEAAutoChargeVO();
@@ -922,12 +1280,112 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         return peaAutoChargeDAO.selectChrgAcntList(listFilter);
     }
 
+    // ===== 토스 빌링키 삭제 (충전계좌 삭제 시) =====
+    // 토스 API: DELETE /v1/billing/{billingKey}  (성공: 200, 본문 없음 / 실패: 에러객체 {code, message})
+    // https://docs.tosspayments.com/reference  (빌링키 삭제)
+
+    /**
+     * 삭제할 충전계좌의 토스 빌링키를 토스에서 지운다. 성공/실패 결과는 각각 이력 껍데기에 남긴다.
+     *  - 빌링키가 없는 계좌(이미 지워졌거나 비어 있음)는 토스를 호출하지 않고 넘어간다.
+     *  - 토스 삭제가 실패하면(2xx 가 아니거나 통신 오류) 예외를 던져 이후 DB 처리(논리삭제/BILL_KEY NULL)를 하지 않는다.
+     *    그러면 BILL_KEY 가 DB 에 남아 있어 같은 삭제를 다시 시도할 수 있다.
+     * TODO 이미 토스에서 지워진 빌링키(DB 만 못 지운 상태에서 재시도)를 토스가 어떤 에러코드로 돌려주는지 확인해서,
+     *      그 코드는 성공처럼 넘어가도록 처리할 것. (지금은 그 경우에도 실패로 끝나 계좌를 삭제할 수 없다)
+     */
+    private void deleteTossBillingKey(PEAAutoChargeVO account) throws Exception {
+        String billKey = account.getBillKey();
+        if (!hasText(billKey)) {
+            logger.info("토스 빌링키 삭제 생략 - 빌링키 없음. mcustNo: {}, acntSeq: {}", account.getMcustNo(), account.getAcntSeq());
+            return;
+        }
+
+        String secretKey = getTossSecretKey();
+        if (secretKey == null || secretKey.isEmpty()) {
+            throw new IllegalStateException("토스 시크릿키 환경변수(" + TOSS_SECRET_KEY_ENV + ")가 설정되지 않았습니다.");
+        }
+
+        String encodedBillKey = URLEncoder.encode(billKey, StandardCharsets.UTF_8);
+
+        JSONObject tossRes;
+        try {
+            tossRes = deleteJson(tossApiHost + BILLING_PAYMENT_PATH + encodedBillKey, secretKey);
+        } catch (AutoChargeException e) {
+            // 토스까지 못 간 통신 오류. 토스 응답(statusCode/code)이 없어서 예외의 코드/메시지를 남긴다.
+            saveTossBillingKeyDeleteFailHis(account, null, e.getErrCd(), e.getMessage());
+            throw e;
+        }
+
+        int statusCode = (Integer) tossRes.get("statusCode");
+        if (statusCode >= 200 && statusCode < 300) {
+            saveTossBillingKeyDeleteSuccessHis(account, statusCode);
+            logger.info("토스 빌링키 삭제 완료 - mcustNo: {}, acntSeq: {}", account.getMcustNo(), account.getAcntSeq());
+            return;
+        }
+
+        // 토스 에러객체: code / message. 둘 다 비어 있고 statusCode(예: 404)만 오면 토스가 만든 응답이 아닐 수 있다
+        // (요청 주소가 틀렸거나, 중간 게이트웨이/프록시가 막은 경우) → 아래 로그의 url/응답 전체로 확인한다.
+        String errCode = (String) tossRes.get("code");
+        String errMessage = (String) tossRes.get("message");
+        logger.error("토스 빌링키 삭제 실패 - mcustNo: {}, acntSeq: {}, status: {}, code: {}, message: {}, url: {}, response: {}",
+                account.getMcustNo(), account.getAcntSeq(), statusCode, errCode, errMessage,
+                tossApiHost + BILLING_PAYMENT_PATH + maskKey(encodedBillKey), tossRes);
+        saveTossBillingKeyDeleteFailHis(account, statusCode, errCode, errMessage);
+        throw new IllegalStateException("토스 빌링키 삭제에 실패했습니다.");
+    }
+
+    // 로그에 빌링키 전체를 남기지 않도록 앞 4자리만 보이게 가린다.
+    private String maskKey(String key) {
+        return key == null || key.length() <= 4 ? "****" : key.substring(0, 4) + "****";
+    }
+
+    /**
+     * 토스 빌링키 삭제 성공 이력 적재 자리(껍데기). 실제 INSERT 는 회사 프로젝트에서 채운다.
+     * 성공은 본문이 없어 HTTP 상태코드(statusCode)만 있다. 빌링키 값 자체는 이력/로그에 남기지 않는다.
+     * package-private: 단위테스트에서 오버라이드해서 값을 확인한다. 적재가 실패해도 원래 흐름을 바꾸지 않도록 예외를 삼킨다.
+     */
+    void saveTossBillingKeyDeleteSuccessHis(PEAAutoChargeVO account, int statusCode) {
+        Map<String, Object> hisMap = new HashMap<>();
+        hisMap.put("mcustNo", account.getMcustNo());
+        hisMap.put("acntSeq", account.getAcntSeq());
+        hisMap.put("statusCode", statusCode);
+
+        try {
+            // TODO(회사) 여기서 토스 빌링키 삭제 성공 이력 INSERT (hisMap: mcustNo, acntSeq, statusCode)
+            logger.info("[토스 빌링키 삭제 성공 이력 적재 자리] {}", hisMap);
+        } catch (Exception e) {
+            logger.error("토스 빌링키 삭제 성공 이력 적재 실패 - {}", hisMap, e);
+        }
+    }
+
+    /**
+     * 토스 빌링키 삭제 실패 이력 적재 자리(껍데기). 실제 INSERT 는 회사 프로젝트에서 채운다.
+     * statusCode: HTTP 상태코드 (통신 오류처럼 토스 응답이 없으면 null), code / message: 토스 에러객체 값
+     * (통신 오류면 AutoChargeException 의 errCd / message).
+     * package-private: 단위테스트에서 오버라이드해서 값을 확인한다. 적재가 실패해도 원래 흐름(예외)을 바꾸지 않도록 예외를 삼킨다.
+     */
+    void saveTossBillingKeyDeleteFailHis(PEAAutoChargeVO account, Integer statusCode, String code, String message) {
+        Map<String, Object> hisMap = new HashMap<>();
+        hisMap.put("mcustNo", account.getMcustNo());
+        hisMap.put("acntSeq", account.getAcntSeq());
+        hisMap.put("statusCode", statusCode);
+        hisMap.put("code", code);
+        hisMap.put("message", message);
+
+        try {
+            // TODO(회사) 여기서 토스 빌링키 삭제 실패 이력 INSERT (hisMap: mcustNo, acntSeq, statusCode, code, message)
+            //   - message 는 컬럼 길이를 넘을 수 있으니 truncateBytes 로 자를 것 (컬럼 길이는 회사 테이블 기준).
+            logger.info("[토스 빌링키 삭제 실패 이력 적재 자리] {}", hisMap);
+        } catch (Exception e) {
+            logger.error("토스 빌링키 삭제 실패 이력 적재 실패 - {}", hisMap, e);
+        }
+    }
+
     /**
      * 토스 결제 취소 요청.
      * guides/v2/cancel-payment
      */
     private JSONObject requestTossPaymentCancel(String paymentKey, String cancelReason) throws Exception {
-        String secretKey = System.getenv(TOSS_SECRET_KEY_ENV);
+        String secretKey = getTossSecretKey();
         if (secretKey == null || secretKey.isEmpty()) {
             throw new IllegalStateException("토스 시크릿키 환경변수(" + TOSS_SECRET_KEY_ENV + ")가 설정되지 않았습니다.");
         }
@@ -946,8 +1404,10 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         int statusCode = (Integer) responseBody.get("statusCode");
         if (statusCode != 200) {
             String tossMessage = (String) responseBody.get("message");
+            String tossCode = (String) responseBody.get("code");   // 예: ALREADY_CANCELED_PAYMENT. 난수 테이블 RESP_CD 로 그대로 쓴다
             logger.error("토스 결제 취소 실패 - paymentKey: {}, status: {}, body: {}", paymentKey, statusCode, responseBody);
-            throw new IllegalStateException("토스 결제 취소에 실패했습니다. (" + (tossMessage == null ? "사유 미상" : tossMessage) + ")");
+            throw new AutoChargeException(hasText(tossCode) ? tossCode : "TOSS_CANCEL_FAIL",
+                    "토스 결제 취소에 실패했습니다. (" + (tossMessage == null ? "사유 미상" : tossMessage) + ")");
         }
 
         logger.info("토스 결제 취소 완료 - paymentKey: {}", paymentKey);
@@ -995,7 +1455,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
      * 토스 빌링키 자동결제 요청.
      * 참조: https://docs.tosspayments.com/guides/v2/billing/integration-api
      */
-    private JSONObject requestTossBillingPayment(PEAAutoChargeVO billingInfo, PEAAutoChargeReq.Charge reqVO, int chargeAmt)
+    private JSONObject  requestTossBillingPayment(PEAAutoChargeVO billingInfo, PEAAutoChargeReq.Charge reqVO, int chargeAmt)
             throws Exception {
         String billKey = billingInfo.getBillKey();
         String customerKey = billingInfo.getCustKey();
@@ -1007,7 +1467,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
             throw new IllegalStateException("토스 customerKey가 없습니다.");
         }
 
-        String secretKey = System.getenv(TOSS_SECRET_KEY_ENV);
+        String secretKey = getTossSecretKey();
         if (secretKey == null || secretKey.isEmpty()) {
             throw new IllegalStateException("토스 시크릿키 환경변수(" + TOSS_SECRET_KEY_ENV + ")가 설정되지 않았습니다.");
         }
@@ -1031,7 +1491,9 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
 
         int statusCode = (Integer) responseBody.get("statusCode");
         if (statusCode != 200) {
-            logger.error("토스 빌링 결제 실패 - status: {}, body: {}", statusCode, responseBody);
+            // 토스 실패 응답은 {"code": "...", "message": "..."} 형태. 어떤 사유로 실패했는지 코드/메시지를 남긴다.
+            logger.error("토스 빌링 결제 실패 - orderId: {}, status: {}, code: {}, message: {}",
+                    orderId, statusCode, responseBody.get("code"), responseBody.get("message"));
             throw new IllegalStateException("토스 빌링 결제에 실패했습니다.");
         }
 
@@ -1078,6 +1540,50 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         }
 
         JSONObject responseBody = (JSONObject) new JSONParser().parse(response.body());
+        responseBody.put("statusCode", response.statusCode());
+        return responseBody;
+    }
+
+    /**
+     * 토스 DELETE 호출 (빌링키 삭제). postJson 을 복사해서 호출 방식만 바꾼 독립 메서드다(다른 메서드를 안 건드리고 이 메서드만 붙이면 됨).
+     * postJson 과 다른 점은 두 가지뿐이다.
+     *  1) 요청 방식이 POST 가 아니라 DELETE (요청 본문 없음, Content-Type 헤더 없음)
+     *  2) 성공(200)은 응답 본문이 비어 있어서, postJson 처럼 바로 JSON 파싱하면 빈 문자열에서 예외가 난다 → 본문이 비어 있으면 빈 JSON 으로 둔다
+     *     (JSON 이 아닌 본문, 예: 프록시의 HTML 404 는 "rawBody" 키에 앞 500자를 담아 돌려준다)
+     * postJson 과 같은 이유로 package-private: 단위테스트에서 오버라이드한다.
+     */
+    JSONObject deleteJson(String urlStr, String secretKey) throws Exception {
+        String auth = Base64.getEncoder().encodeToString((secretKey + ":").getBytes(StandardCharsets.UTF_8));
+
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(urlStr))
+                .timeout(Duration.ofSeconds(15))
+                .header("Authorization", "Basic " + auth)
+                .DELETE()
+                .build();
+
+        HttpResponse<String> response;
+        try {
+            response = HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        } catch (java.io.IOException e) {
+            logger.error("토스 API 연결 실패 - url: {}", urlStr, e);
+            throw new AutoChargeException("CONN_ERROR", "토스 서버와 통신 중 오류가 발생했습니다. (" + e.getMessage() + ")", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            logger.error("토스 API 요청이 중단됨 - url: {}", urlStr, e);
+            throw new AutoChargeException("CONN_ERROR", "토스 서버 요청이 중단되었습니다. (" + e.getMessage() + ")", e);
+        }
+
+        String body = response.body();
+        JSONObject responseBody = new JSONObject();
+        if (body != null && !body.trim().isEmpty()) {
+            try {
+                responseBody = (JSONObject) new JSONParser().parse(body);
+            } catch (org.json.simple.parser.ParseException e) {
+                // JSON 이 아닌 응답(예: 게이트웨이/프록시가 돌려준 HTML 404). 원인 파악용으로 본문을 그대로 남긴다.
+                responseBody.put("rawBody", body.length() > 500 ? body.substring(0, 500) : body);
+            }
+        }
         responseBody.put("statusCode", response.statusCode());
         return responseBody;
     }

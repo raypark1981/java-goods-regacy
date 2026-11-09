@@ -23,10 +23,16 @@
         │      그 외/미전달      : 1주일(기존 하드코딩 값과 동일)
         │
         ├ (3) 충전취소 가능 플래그 CNCL_AVAL_YN  -> SELECT 절. 기획서 규칙 1,2 (충전취소 버튼 노출 판단용)
-        │      7일 이내(실제 충전일 TRAN_DT 기준) + 미사용(PE_USE_DTL) + 제휴충전 아님(화이트리스트)
+        │      적립(10) 행 + 7일 이내(실제 충전일 TRAN_DT 기준) + 미사용(PE_USE_DTL) + 제휴충전 아님(화이트리스트)
+        │      + 이미 취소된 충전 아님(원장의 적립취소(20) 행이 ALCO_CHRG_ORAPNO 로 이 충전의 ALCO_CHRG_APRVL_NO 를 가리키지 않을 것)
         │
-        └ (5) TO-BE 거래유형 축소 : 바깥 WHERE, CCM.CD IN ('10','20')
-               EXPS_TRAN_TYPE_GBCD 10=적립(충전), 20=적립취소(충전취소). 나머지(사용/양수양도/소멸 등) 제외.
+        ├ (5) TO-BE 거래유형 축소 : 바깥 WHERE, CCM.CD IN ('10','20')
+        │      EXPS_TRAN_TYPE_GBCD 10=적립(충전), 20=적립취소(충전취소). 나머지(사용/양수양도/소멸 등) 제외.
+        │
+        └ (6) 자동/예약충전 계좌 노출 : SELECT 절 + FROM/WHERE 에 AP_CUST_PNT_AUTO_CHRG_HIS(ACPACH) 아우터조인
+               PTLD.APRVL_LEDG_NO = ACPACH.APRVL_LEDG_NO (충전/취소 때 나이스 keyMap 의 승인원장번호를 이력에 저장해 둠).
+               자동(01)/예약(02) 구분 없이 이력이 붙는 건만 계좌가 나오고, 없으면(즉시충전 등) NULL.
+               충전 건은 적립(10) 이력, 취소 건은 취소(20) 이력이 각각 자기 승인원장번호로 붙는다.
 
         ※ 환불(60%/80% 사용률, 월3회) 은 이 화면(전체 내역조회) 담당 아님 - "충전취소/환불" 화면의
           "환불 신청" 탭은 별도 쿼리라서, 그쪽 캡처 확보되면 별도 파일로 만들 것.
@@ -38,21 +44,14 @@
           - OCRN_PNT = 발생포인트 (적립건에선 충전금액), USE_PNT = 사용포인트
 
         ※ 규칙2(제휴충전 취소 불가)는 블랙리스트(제휴 코드 찾기) 대신 화이트리스트로 처리 =
-          realPayStlmGbcdIn 목록에 있는 정식 결제분만 취소 가능, 나머지(제휴 등)는 자동 불가.
+          CNCL_AVAL_YN 안의 PREP_CHRG_STLM_GBCD IN (...) 목록에 있는 정식 결제분만 취소 가능, 나머지(제휴 등)는 자동 불가.
 
         ※ 아직 추정값+TODO 로 둔 것:
           - "충전일"이 PTLD.TRAN_DT 가 맞는지 (ATLPD.APRVL_DT 가능성)
-          - realPayStlmGbcdIn 의 02, 03 이 정확히 뭔지 (체크카드/간편결제 추정)
+          - CNCL_AVAL_YN 의 결제구분 목록 중 02, 03 이 정확히 뭔지 (체크카드/간편결제 추정)
 
         - 호출부(DAO 인터페이스/Service/Controller)는 이번 요청 범위에서 제외 (Mapper만).
     -->
-    <!-- 소스(PayMethod)에 정의된 '정식 결제' 결제구분코드 화이트리스트.
-         01 카드 / 02,03 (체크카드·간편결제 추정) / 10 카카오페이 / 11 네이버페이 / 96 계좌이체 / 82 예약충전 / 83 자동충전.
-         이 목록에 없으면(제휴포인트·제휴상품권·기타 수십 종) 취소·환불 불가. -->
-    <sql id="realPayStlmGbcdIn">
-        ('01','02','03','10','11','96','82','83')
-    </sql>
-
     <select id="selectChrgPntHisList" parameterType="map" resultType="hmfrnt.common.HdgmMap">
         /* PEAPrepPointDAO.selectChrgPntHisList */
         SELECT /* CommonSql.pageingTop */
@@ -70,19 +69,33 @@
                   <!-- TODO 스켈레톤: 실제 SELECT 컬럼 목록(APRVL_DT/APRVL_HMS CASE, TRAN_TYPE_RSN_CD_NM,
                        OCRN_PNT, F_CM_CLGRLGRP_DECODE 코드명, COPN_NO 마스킹 CASE 등)은 실소스에서 그대로 -->
 
-                  <!-- ▼▼▼ 추가(3): 충전취소 가능 플래그 (기획서 규칙 1,2) ▼▼▼ -->
+                  <!-- ▼▼▼ 추가(3): 충전취소 가능 플래그 (기획서 규칙 1,2 + 이미 취소된 건 제외) ▼▼▼ -->
                   , CASE
-                        WHEN PTLD.TRAN_DT >= TO_CHAR(SYSDATE - 6, 'YYYYMMDD')       /* 규칙1: 충전일 포함 7일 이내 (STL_BSIC_DT 아님, 실제 충전일) */
+                        WHEN PTLD.TRAN_TYPE_GBCD = '10'                              /* 적립(충전) 행만 취소 대상. 적립취소(20) 행 자체는 항상 N */
+                         AND PTLD.TRAN_DT >= TO_CHAR(SYSDATE - 6, 'YYYYMMDD')       /* 규칙1: 충전일 포함 7일 이내 (STL_BSIC_DT 아님, 실제 충전일) */
                          AND NOT EXISTS (                                            /* 규칙1: 미사용 */
                                  SELECT 1
                                    FROM PE_USE_DTL U
                                   WHERE U.ALCO_CHRG_APRVL_NO = PTLD.ALCO_CHRG_APRVL_NO
                                     AND NVL(U.CNCL_YN, 'N') = 'N'
                              )
-                         AND PTLD.PREP_CHRG_STLM_GBCD IN <include refid="realPayStlmGbcdIn"/>   /* 규칙2: 정식 결제분만 취소 가능(제휴포인트/제휴상품권 등은 화이트리스트에서 빠져 자동 불가) */
+                         AND PTLD.PREP_CHRG_STLM_GBCD IN ('01','02','03','10','11','96','82','83')   /* 규칙2: 정식 결제분만 취소 가능. 01 카드 / 02,03 체크카드·간편결제 추정 / 10 카카오페이 / 11 네이버페이 / 96 계좌이체 / 82 예약충전 / 83 자동충전. 이 목록에 없으면(제휴포인트·제휴상품권 등) 취소 불가 */
+                         AND NOT EXISTS (                                            /* 이미 취소된 충전 제외: 원장에 이 충전을 원승인번호로 가리키는 적립취소(20) 행이 있으면 취소 불가 */
+                                 SELECT 1
+                                   FROM PE_TRAN_LEDG_DTL X
+                                  WHERE X.MCUST_NO           = PTLD.MCUST_NO
+                                    AND X.TRAN_TYPE_GBCD     = '20'                      /* 적립취소 행 */
+                                    AND X.ALCO_CHRG_ORAPNO   = PTLD.ALCO_CHRG_APRVL_NO   /* 취소 행의 원승인번호 = 적립(10) 행의 나이스 승인번호 */
+                             )
                         THEN 'Y' ELSE 'N'
                     END AS CNCL_AVAL_YN
                   <!-- ▲▲▲ 추가(3) 끝 ▲▲▲ -->
+
+                  <!-- ▼▼▼ 추가(6): 자동/예약충전 계좌정보 (이력이 붙는 건만 값이 나오고 나머지는 NULL) ▼▼▼ -->
+                  , ACPACH.BANK_GBCD     AS CHRG_BANK_GBCD
+                  , ACPACH.BANK_ACNT_NM  AS CHRG_BANK_ACNT_NM
+                  , ACPACH.ACNT_NO       AS CHRG_ACNT_NO
+                  <!-- ▲▲▲ 추가(6) 끝 ▲▲▲ -->
 
                   <!-- 환불(RFND_AVAL_YN, 60%/80% 사용률 + 월3회)은 여기서 뺌.
                        환불은 "충전취소"와 별개 화면/탭("환불 신청")이라, 그쪽 쿼리를 따로 확인해서 넣어야 함. -->
@@ -116,6 +129,7 @@
                   , CM_CD_MST             CCM
                   , AP_COPN_USE_DTL       ACUD
                   , CM_PTCO_CH_MST        CPCM
+                      , AP_CUST_PNT_AUTO_CHRG_HIS ACPACH   <!-- 추가(6) -->
                 WHERE
                     ATLD.MCUST_NO = PTLD.MCUST_NO
                 AND ATLPD.APRVL_LEDG_NO = ATLD.APRVL_LEDG_NO
@@ -134,6 +148,12 @@
                 AND ATLPD.APRVL_LEDG_NO = ACUD.APRVL_LEDG_NO(+)
                 AND ATLPD.PTCO_ID    = CPCM.PTCO_ID
                 AND ATLPD.PTCO_CH_ID = CPCM.PTCO_CH_ID
+
+                <!-- ▼▼▼ 추가(6): 자동/예약충전 이력 아우터조인 (원장 APRVL_LEDG_NO = 이력 APRVL_LEDG_NO) ▼▼▼ -->
+                AND PTLD.APRVL_LEDG_NO = ACPACH.APRVL_LEDG_NO(+)
+                AND PTLD.MCUST_NO      = ACPACH.MCUST_NO(+)
+                <!-- ▲▲▲ 추가(6) 끝 ▲▲▲ -->
+
                 <!-- ▼▼▼ 추가(2): 조회기간 필터 - 아래 한 블록이 기존 "ATLPD.STL_BSIC_DT BETWEEN ... (1주일 하드코딩)" 한 줄을 대체 ▼▼▼ -->
                 <choose>
                     <when test="srchPeriod == '1W'">

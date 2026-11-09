@@ -30,4 +30,5 @@ public class PEAPntAutoChrgHisVO extends BaseVo {
     private String procRstGbcd;        // 처리결과구분코드
     private String errCd;              // 오류코드
     private String errMsgCntn;         // 오류메시지내용
+    private String aprvlLedgNo;        // 승인원장번호 (나이스 충전/취소 응답 keyMap 에서 받아 저장. 충전내역 조회의 원장 조인용)
 }

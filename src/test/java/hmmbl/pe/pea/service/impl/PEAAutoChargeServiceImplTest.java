@@ -1,17 +1,25 @@
 package hmmbl.pe.pea.service.impl;
 
 import hmmbl.pe.pea.vo.CustInfoVO;
+import hmmbl.pe.pea.vo.PEAAutoChargeVO;
 import hmmbl.pe.pea.vo.PEAAutoChargeReq;
 import hmmbl.pe.pea.vo.PEAAutoChargeResVO;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import hmmbl.pe.pea.service.dao.PEAOtcDAO;
+import hmmbl.pe.pea.exception.AutoChargeException;
 import hmmbl.pe.pea.service.dao.PEAAutoChargeDAO;
+import hmmbl.pe.pea.vo.PEAAutoChrgReqnHisVO;
 import hmmbl.pe.pea.vo.PEARsvChrgReqDtlVO;
+import hmmbl.pe.pea.vo.PEAPntAutoChrgHisVO;
+import org.json.simple.JSONArray;
 import org.json.simple.JSONObject;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Proxy;
 import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -19,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 public class PEAAutoChargeServiceImplTest {
@@ -339,6 +348,7 @@ public class PEAAutoChargeServiceImplTest {
         assertEquals("test0001@example.com", charge.getCustomerEmail());
         assertNull(charge.getAcntSeq());                               // 계좌는 지정 안 함 → requestAutoCharge 가 1순위 사용
         assertEquals("POS_POSKEY00000000000001", charge.getOrderId()); // 결제KEY 로 orderId 고정(재호출 이중결제 방지)
+        assertEquals("POSKEY00000000000001", charge.getStlmKey());     // 이후 requestAutoCharge 가 이 키로 난수 테이블 갱신
     }
 
     @Test
@@ -427,5 +437,494 @@ public class PEAAutoChargeServiceImplTest {
         assertNull(charge.getCustomerEmail());
         assertNull(charge.getCustomerName());
         assertNull(charge.getOrderId());
+    }
+
+    // ===== 난수 결제KEY(POS) 요청의 결과를 난수 테이블에 한 번 남긴다 (requestAutoCharge) =====
+    // 새 행을 쌓지 않고(취소 행/upsert 없음) 적립(10) 행을 갱신. 성공: 토스 직후 결제키 → 최종에 승인번호/실충전금액/0000. 실패: 예외 코드/메시지. stlmKey 없는 일반 요청은 갱신 안 함.
+
+    /** 흐름 전체를 돌려볼 서비스. 토스 호출(postJson)·시크릿키·나이스를 가짜로 대체한다. */
+    private static class Flow {
+        final List<PEAAutoChrgReqnHisVO> updates = new ArrayList<>();
+        final List<String> postedUrls = new ArrayList<>();
+        int updateResult = 1;
+        int tossStatus = 200;
+        int tossCancelStatus = 200;
+        String niceAprvlNo = "NICE-APRVL-0001";
+        Integer avlbPnt = 500000;
+        // 사용취소(40) 흐름용
+        PEAAutoChargeReq.Cancel cancelTarget;                    // selectAutoChrgCancelTargetInfo 결과 (null=대상 없음)
+        PEAPntAutoChrgHisVO originalHis;                         // 충전 이력(원 결제). null 이면 본인 결제 아님
+        String niceCancelAprvlNo = "NICE-CANCEL-0001";           // null/빈 값 = 나이스 취소 실패
+        boolean niceCancelThrows = false;
+        String niceLedgNo = "LEDG-CHARGE-1";                     // 나이스 충전 keyMap 의 승인원장번호 (null=안 줌)
+        String niceCancelLedgNo = "LEDG-CANCEL-1";               // 나이스 취소 keyMap 의 승인원장번호 (null=안 줌)
+        String tossCancelCode = null;                            // 토스 취소 실패 응답의 code
+        String cancelReason;                                     // 토스 취소 요청에 실린 사유
+        final List<PEAPntAutoChrgHisVO> histories = new ArrayList<>();
+        final List<String> niceCancelCalls = new ArrayList<>();
+
+        PEAAutoChargeServiceImpl service() {
+            PEAAutoChargeVO acnt = new PEAAutoChargeVO();
+            acnt.setMcustNo("TEST0001");
+            acnt.setAcntSeq(7);
+            acnt.setBillKey("billkey-1");
+            acnt.setCustKey("custkey-1");
+            PEAAutoChargeDAO dao = (PEAAutoChargeDAO) Proxy.newProxyInstance(
+                    PEAAutoChargeDAO.class.getClassLoader(), new Class<?>[]{PEAAutoChargeDAO.class},
+                    (proxy, method, args) -> {
+                        switch (method.getName()) {
+                            case "selectBillingKey":
+                                return Collections.singletonList(acnt);
+                            case "selectAvlbPnt":
+                                return avlbPnt;
+                            case "selectAutoChrgCancelTargetInfo":
+                                return cancelTarget;
+                            case "selectPntAutoChrgHisByPaymentKey":
+                                return originalHis;
+                            case "insertPntAutoChrgHis":
+                                histories.add((PEAPntAutoChrgHisVO) args[0]);
+                                return null;
+                            case "updateAutoChrgReqnHis": {
+                                PEAAutoChrgReqnHisVO src = (PEAAutoChrgReqnHisVO) args[0];
+                                PEAAutoChrgReqnHisVO copy = new PEAAutoChrgReqnHisVO();   // 호출 시점 값을 보존
+                                copy.setStlmKey(src.getStlmKey()); copy.setMcustNo(src.getMcustNo()); copy.setTranTypeGbcd(src.getTranTypeGbcd());
+                                copy.setRespCd(src.getRespCd()); copy.setRespMsg(src.getRespMsg());
+                                copy.setAlcoTranId(src.getAlcoTranId()); copy.setAlcoChrgAprvlNo(src.getAlcoChrgAprvlNo()); copy.setRealChrgAmt(src.getRealChrgAmt());
+                                updates.add(copy);
+                                return updateResult;
+                            }
+                            default:
+                                return null;   // insertPntAutoChrgHis 등 void
+                        }
+                    });
+            return new PEAAutoChargeServiceImpl(dao, null) {
+                @Override
+                String getTossSecretKey() {
+                    return "dummy-secret";
+                }
+
+                @Override
+                JSONObject postJson(String urlStr, String secretKey, JSONObject requestBody) {
+                    postedUrls.add(urlStr);
+                    JSONObject res = new JSONObject();
+                    if (urlStr.endsWith("/cancel")) {
+                        cancelReason = (String) requestBody.get("cancelReason");
+                        res.put("statusCode", tossCancelStatus);
+                        res.put("status", "CANCELED");
+                        res.put("message", "취소 거절");
+                        if (tossCancelCode != null) {
+                            res.put("code", tossCancelCode);
+                        }
+                        if (tossCancelStatus == 200) {
+                            JSONArray cancels = new JSONArray();
+                            JSONObject first = new JSONObject();
+                            first.put("transactionKey", "TXKEY-CANCEL-1");
+                            cancels.add(first);
+                            res.put("cancels", cancels);
+                        }
+                        return res;
+                    }
+                    res.put("statusCode", tossStatus);
+                    if (tossStatus == 200) {
+                        res.put("paymentKey", "PAYKEY-TEST-1");
+                        res.put("orderId", requestBody.get("orderId"));
+                        res.put("totalAmount", requestBody.get("amount"));
+                        res.put("status", "DONE");
+                    } else {
+                        res.put("message", "토스 거절");
+                    }
+                    return res;
+                }
+
+                @Override
+                String requestNiceCharge(String mcustNo, int chargeAmt, java.util.Map<String, Object> keyMap) {
+                    if (niceLedgNo != null) {
+                        keyMap.put(KEY_APRVL_LEDG_NO, niceLedgNo);
+                    }
+                    return niceAprvlNo;
+                }
+
+                @Override
+                String requestNiceCancel(String mcustNo, String alcoChrgAprvlNo, int cancelAmt, java.util.Map<String, Object> keyMap) {
+                    niceCancelCalls.add(mcustNo + "/" + alcoChrgAprvlNo + "/" + cancelAmt);
+                    if (niceCancelLedgNo != null) {
+                        keyMap.put(KEY_APRVL_LEDG_NO, niceCancelLedgNo);
+                    }
+                    if (niceCancelThrows) {
+                        throw new IllegalStateException("나이스 통신 오류");
+                    }
+                    return niceCancelAprvlNo;
+                }
+            };
+        }
+    }
+
+    private PEAAutoChargeReq.Charge posCharge(String stlmKey) {
+        PEAAutoChargeReq.Charge c = new PEAAutoChargeReq.Charge();
+        c.setMcustNo("TEST0001");
+        c.setChargeAmt(2000);        // 1만원 단위 올림 → 10000
+        c.setStlmKey(stlmKey);
+        c.setOrderId(stlmKey == null ? null : "POS_" + stlmKey);
+        return c;
+    }
+
+    @Test
+    void 난수요청_성공이면_토스결제키_먼저_저장하고_최종에_승인번호_실충전금액_0000_기록() throws Exception {
+        Flow f = new Flow();
+
+        f.service().requestAutoCharge(posCharge("KEY1"));
+
+        assertEquals(2, f.updates.size());                         // 새 행은 없고, 같은 적립 행을 두 번 갱신
+        PEAAutoChrgReqnHisVO toss = f.updates.get(0);
+        assertEquals("KEY1", toss.getStlmKey());
+        assertEquals("TEST0001", toss.getMcustNo());
+        assertEquals("10", toss.getTranTypeGbcd());                // 적립(10) 행
+        assertEquals("PAYKEY-TEST-1", toss.getAlcoTranId());      // 토스 paymentKey → ALCO_TRAN_ID
+        assertNull(toss.getRespCd());                              // 아직 최종 아님 → RESP_CD 는 비워 둠(가드용)
+        assertNull(toss.getRealChrgAmt());
+
+        PEAAutoChrgReqnHisVO fin = f.updates.get(1);
+        assertEquals("10", fin.getTranTypeGbcd());
+        assertEquals("0000", fin.getRespCd());
+        assertNotNull(fin.getRespMsg());
+        assertEquals("NICE-APRVL-0001", fin.getAlcoChrgAprvlNo()); // 나이스 승인번호 → ALCO_CHRG_APRVL_NO
+        assertEquals(10000, fin.getRealChrgAmt());                 // 요청 2000 → 1만원 단위 올림 후 실제 충전금액
+    }
+
+    @Test
+    void 난수요청_토스_실패면_예외_코드가_응답코드() {
+        Flow f = new Flow();
+        f.tossStatus = 400;
+
+        assertThrows(AutoChargeException.class, () -> f.service().requestAutoCharge(posCharge("KEY2")));
+
+        assertEquals(1, f.updates.size());                         // 토스 결제키 저장 없음, 실패 결과만
+        PEAAutoChrgReqnHisVO fin = f.updates.get(0);
+        assertEquals("BILLING_FAILED", fin.getRespCd());           // AutoChargeException.errCd 그대로
+        assertNull(fin.getAlcoTranId());
+        assertEquals("10", fin.getTranTypeGbcd());
+        assertTrue(fin.getRespMsg().contains("자동충전 결제 실패"));
+    }
+
+    @Test
+    void 난수요청_나이스_실패면_토스취소하고_NICE_FAIL을_기록() {
+        Flow f = new Flow();
+        f.niceAprvlNo = null;
+
+        assertThrows(AutoChargeException.class, () -> f.service().requestAutoCharge(posCharge("KEY3")));
+
+        assertEquals(2, f.updates.size());                         // 취소 행(20)은 쌓지 않는다: 토스 결제키 저장 + 최종 실패
+        assertEquals("PAYKEY-TEST-1", f.updates.get(0).getAlcoTranId());   // 토스 키는 남아 있음(추적용)
+        assertEquals("NICE_FAIL", f.updates.get(1).getRespCd());
+        assertEquals("10", f.updates.get(1).getTranTypeGbcd());
+        assertNull(f.updates.get(1).getAlcoChrgAprvlNo());         // 실패에는 승인번호/금액 없음
+        assertNull(f.updates.get(1).getRealChrgAmt());
+        assertTrue(f.postedUrls.stream().anyMatch(u -> u.endsWith("/cancel")));   // 토스 결제 자동 취소는 그대로 호출
+    }
+
+    @Test
+    void 난수요청_나이스_실패인데_토스_취소도_실패하면_메시지에_취소_실패가_담긴다() {
+        Flow f = new Flow();
+        f.niceAprvlNo = null;
+        f.tossCancelStatus = 500;
+
+        assertThrows(AutoChargeException.class, () -> f.service().requestAutoCharge(posCharge("KEY4")));
+
+        assertEquals("NICE_FAIL", f.updates.get(1).getRespCd());
+        assertTrue(f.updates.get(1).getRespMsg().contains("토스 결제 취소도 실패"));
+    }
+
+    @Test
+    void 난수요청_결제_전_검증_실패도_기록되고_코드없는_예외는_9999() {
+        Flow f = new Flow();
+        f.avlbPnt = 0;   // 최대충전가능금액 0 → 충전 불가(IllegalArgumentException)
+
+        assertThrows(IllegalArgumentException.class, () -> f.service().requestAutoCharge(posCharge("KEY5")));
+
+        assertEquals(1, f.updates.size());
+        assertEquals("9999", f.updates.get(0).getRespCd());
+        assertTrue(f.postedUrls.isEmpty());                         // 토스는 호출되지도 않음
+    }
+
+    @Test
+    void 일반요청_stlmKey_없으면_난수테이블을_갱신하지_않는다() throws Exception {
+        Flow f = new Flow();
+
+        f.service().requestAutoCharge(posCharge(null));
+
+        assertTrue(f.updates.isEmpty());
+    }
+
+    @Test
+    void 난수테이블_갱신이_0건이어도_결제_결과는_그대로_반환() throws Exception {
+        Flow f = new Flow();
+        f.updateResult = 0;   // 이미 결과가 기록된 키 등
+
+        PEAAutoChargeResVO res = f.service().requestAutoCharge(posCharge("KEY6"));
+
+        assertEquals("PAYKEY-TEST-1", res.getPaymentKey());          // 결제 성공은 되돌리지 않음(로그만)
+    }
+
+    // ===== truncateBytes: 컬럼이 BYTE 크기라 한글은 글자 수가 아니라 바이트 기준으로 자른다 =====
+
+    @Test
+    void truncateBytes_바이트_기준으로_자르고_글자_중간은_자르지_않는다() {
+        String ko = "가나다라마";   // 한글 5자 = 15바이트
+        assertEquals("가나다라마", PEAAutoChargeServiceImpl.truncateBytes(ko, 15));
+        assertEquals("가나다", PEAAutoChargeServiceImpl.truncateBytes(ko, 10));   // 10바이트 → 3글자(9바이트)
+        assertEquals("가나", PEAAutoChargeServiceImpl.truncateBytes(ko, 6));
+        assertEquals("", PEAAutoChargeServiceImpl.truncateBytes(ko, 2));
+        assertEquals("abc", PEAAutoChargeServiceImpl.truncateBytes("abcdef", 3));
+        assertNull(PEAAutoChargeServiceImpl.truncateBytes(null, 10));
+
+        String longKo = new String(new char[200]).replace('\0', '가');   // 600바이트
+        assertTrue(PEAAutoChargeServiceImpl.truncateBytes(longKo, 300).getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 300);
+    }
+
+    // ===== POS 사용취소(40): 결제KEY 로 원 충전을 찾아 토스 → 나이스 순으로 취소하고 사용취소(40) 행에 결과를 남긴다 =====
+
+    private PEAAutoChargeReq.Cancel posCancelTarget() {
+        PEAAutoChargeReq.Cancel c = new PEAAutoChargeReq.Cancel();
+        c.setMcustNo("TEST0001");
+        c.setPaymentKey("PAYKEY-TEST-1");
+        c.setAlcoChrgAprvlNo("NICE-APRVL-0001");
+        return c;
+    }
+
+    private PEAPntAutoChrgHisVO originalHis() {
+        PEAPntAutoChrgHisVO h = new PEAPntAutoChrgHisVO();
+        h.setMcustNo("TEST0001");
+        h.setPaymentKey("PAYKEY-TEST-1");
+        h.setOrderId("POS_KEY1");
+        h.setRealChrgAmt(10000);
+        h.setAcntSeq(7);
+        return h;
+    }
+
+    private PEAAutoChargeReq.CancelRanNum cancelRanNum(String stlmKey) {
+        PEAAutoChargeReq.CancelRanNum r = new PEAAutoChargeReq.CancelRanNum();
+        r.setStlmKey(stlmKey);
+        return r;
+    }
+
+    @Test
+    void POS취소_성공이면_토스취소키_먼저_저장하고_최종에_나이스취소승인번호_취소금액_0000_기록() throws Exception {
+        Flow f = new Flow();
+        f.cancelTarget = posCancelTarget();
+        f.originalHis = originalHis();
+
+        PEAAutoChargeResVO res = f.service().cancelAutoChargeWithRandomNum(cancelRanNum("KEY1"));
+
+        assertEquals("CANCELED", res.getStatus());
+        assertEquals(2, f.updates.size());
+        PEAAutoChrgReqnHisVO toss = f.updates.get(0);
+        assertEquals("KEY1", toss.getStlmKey());
+        assertEquals("40", toss.getTranTypeGbcd());                // 사용취소(40) 행
+        assertEquals("TXKEY-CANCEL-1", toss.getAlcoTranId());      // paymentKey 가 아니라 취소 건 transactionKey
+        assertNull(toss.getRespCd());
+        PEAAutoChrgReqnHisVO fin = f.updates.get(1);
+        assertEquals("40", fin.getTranTypeGbcd());
+        assertEquals("0000", fin.getRespCd());
+        assertEquals("NICE-CANCEL-0001", fin.getAlcoChrgAprvlNo());
+        assertEquals(10000, fin.getRealChrgAmt());
+        assertEquals(1, f.niceCancelCalls.size());
+        assertEquals("TEST0001/NICE-APRVL-0001/10000", f.niceCancelCalls.get(0));   // 원 충전 승인번호로 나이스 취소
+        assertEquals("20", f.histories.get(0).getTranTypeGbcd());  // 충전 이력에는 적립취소(20) 성공
+        assertEquals("01", f.histories.get(0).getProcRstGbcd());
+    }
+
+    @Test
+    void POS취소_취소사유가_없으면_기본사유를_쓰고_있으면_그대로_쓴다() throws Exception {
+        Flow f = new Flow();
+        f.cancelTarget = posCancelTarget();
+        f.originalHis = originalHis();
+        f.service().cancelAutoChargeWithRandomNum(cancelRanNum("KEY1"));
+        assertEquals("POS 사용취소", f.cancelReason);
+
+        Flow g = new Flow();
+        g.cancelTarget = posCancelTarget();
+        g.originalHis = originalHis();
+        PEAAutoChargeReq.CancelRanNum req = cancelRanNum("KEY1");
+        req.setCancelReason("고객 변심");
+        g.service().cancelAutoChargeWithRandomNum(req);
+        assertEquals("고객 변심", g.cancelReason);
+    }
+
+    @Test
+    void POS취소_토스_취소_실패면_토스코드가_응답코드고_나이스는_호출하지_않는다() {
+        Flow f = new Flow();
+        f.cancelTarget = posCancelTarget();
+        f.originalHis = originalHis();
+        f.tossCancelStatus = 400;
+        f.tossCancelCode = "ALREADY_CANCELED_PAYMENT";
+
+        assertThrows(AutoChargeException.class, () -> f.service().cancelAutoChargeWithRandomNum(cancelRanNum("KEY1")));
+
+        assertEquals(1, f.updates.size());
+        assertEquals("ALREADY_CANCELED_PAYMENT", f.updates.get(0).getRespCd());
+        assertEquals("40", f.updates.get(0).getTranTypeGbcd());
+        assertNull(f.updates.get(0).getAlcoTranId());
+        assertTrue(f.niceCancelCalls.isEmpty());
+        assertEquals("02", f.histories.get(0).getProcRstGbcd());   // 충전 이력에는 실패로 남김
+    }
+
+    @Test
+    void POS취소_나이스_취소_실패면_NICE_CANCEL_FAIL이고_토스취소키는_남는다() {
+        Flow f = new Flow();
+        f.cancelTarget = posCancelTarget();
+        f.originalHis = originalHis();
+        f.niceCancelAprvlNo = null;
+
+        AutoChargeException e = assertThrows(AutoChargeException.class,
+                () -> f.service().cancelAutoChargeWithRandomNum(cancelRanNum("KEY1")));
+
+        assertEquals("NICE_CANCEL_FAIL", e.getErrCd());
+        assertEquals(2, f.updates.size());
+        assertEquals("TXKEY-CANCEL-1", f.updates.get(0).getAlcoTranId());   // 토스는 취소됐으니 추적용으로 남음
+        assertEquals("NICE_CANCEL_FAIL", f.updates.get(1).getRespCd());
+        assertTrue(f.updates.get(1).getRespMsg().contains("토스 결제 취소 완료 후"));
+        assertNull(f.updates.get(1).getAlcoChrgAprvlNo());
+        assertEquals("02", f.histories.get(0).getProcRstGbcd());
+    }
+
+    @Test
+    void POS취소_나이스가_예외를_던져도_NICE_CANCEL_FAIL로_기록된다() {
+        Flow f = new Flow();
+        f.cancelTarget = posCancelTarget();
+        f.originalHis = originalHis();
+        f.niceCancelThrows = true;
+
+        assertThrows(AutoChargeException.class, () -> f.service().cancelAutoChargeWithRandomNum(cancelRanNum("KEY1")));
+
+        assertEquals("NICE_CANCEL_FAIL", f.updates.get(1).getRespCd());
+        assertTrue(f.updates.get(1).getRespMsg().contains("나이스 통신 오류"));
+    }
+
+    @Test
+    void POS취소_대상이_없으면_난수테이블을_갱신하지_않고_중단한다() {
+        Flow f = new Flow();   // cancelTarget = null
+
+        assertThrows(IllegalStateException.class, () -> f.service().cancelAutoChargeWithRandomNum(cancelRanNum("KEY1")));
+        assertThrows(IllegalArgumentException.class, () -> f.service().cancelAutoChargeWithRandomNum(cancelRanNum(" ")));
+
+        assertTrue(f.updates.isEmpty());
+        assertTrue(f.postedUrls.isEmpty());
+    }
+
+    @Test
+    void 직접_취소_API는_난수테이블을_건드리지_않고_나이스취소도_호출하지_않는다() throws Exception {
+        Flow f = new Flow();
+        f.originalHis = originalHis();
+        PEAAutoChargeReq.Cancel direct = new PEAAutoChargeReq.Cancel();
+        direct.setMcustNo("TEST0001");
+        direct.setPaymentKey("PAYKEY-TEST-1");
+        direct.setPayMethod("BILL_AUTO");
+
+        f.service().cancelAutoCharge(direct);
+        assertTrue(f.updates.isEmpty());
+        assertTrue(f.niceCancelCalls.isEmpty());
+        assertEquals(1, f.postedUrls.size());                      // 토스 취소만
+
+        Flow g = new Flow();   // 실패해도 마찬가지
+        g.originalHis = originalHis();
+        g.tossCancelStatus = 500;
+        assertThrows(AutoChargeException.class, () -> g.service().cancelAutoCharge(direct));
+        assertTrue(g.updates.isEmpty());
+    }
+
+    @Test
+    void Cancel의_stlmKey_나이스승인번호는_JSON으로_받지_않는다() throws Exception {
+        String json = "{\"mcustNo\":\"TEST0001\",\"paymentKey\":\"PK\",\"stlmKey\":\"HACK\",\"alcoChrgAprvlNo\":\"HACK\"}";
+
+        PEAAutoChargeReq.Cancel cancel = new ObjectMapper().readValue(json, PEAAutoChargeReq.Cancel.class);
+
+        assertEquals("PK", cancel.getPaymentKey());
+        assertNull(cancel.getStlmKey());
+        assertNull(cancel.getAlcoChrgAprvlNo());
+    }
+
+    // ===== 승인원장번호(APRVL_LEDG_NO): 나이스 충전/취소가 keyMap 에 담아 준 값을 이력(AP_CUST_PNT_AUTO_CHRG_HIS)에 저장 =====
+
+    @Test
+    void 충전_성공이면_나이스_keyMap의_승인원장번호가_충전이력에_저장된다() throws Exception {
+        Flow f = new Flow();
+
+        f.service().requestAutoCharge(posCharge("KEY1"));
+
+        assertEquals(1, f.histories.size());
+        assertEquals("10", f.histories.get(0).getTranTypeGbcd());
+        assertEquals("01", f.histories.get(0).getProcRstGbcd());
+        assertEquals("LEDG-CHARGE-1", f.histories.get(0).getAprvlLedgNo());
+    }
+
+    @Test
+    void 충전_나이스_실패여도_keyMap에_담긴_승인원장번호는_실패이력에_남는다() {
+        Flow f = new Flow();
+        f.niceAprvlNo = null;
+
+        assertThrows(AutoChargeException.class, () -> f.service().requestAutoCharge(posCharge("KEY1")));
+
+        assertEquals("02", f.histories.get(0).getProcRstGbcd());
+        assertEquals("LEDG-CHARGE-1", f.histories.get(0).getAprvlLedgNo());
+    }
+
+    @Test
+    void 충전_나이스가_승인원장번호를_안주면_null로_저장() throws Exception {
+        Flow f = new Flow();
+        f.niceLedgNo = null;
+
+        f.service().requestAutoCharge(posCharge("KEY1"));
+
+        assertNull(f.histories.get(0).getAprvlLedgNo());
+    }
+
+    @Test
+    void 충전_토스_실패면_나이스를_안탔으니_승인원장번호는_null() {
+        Flow f = new Flow();
+        f.tossStatus = 400;
+
+        assertThrows(AutoChargeException.class, () -> f.service().requestAutoCharge(posCharge("KEY1")));
+
+        assertNull(f.histories.get(0).getAprvlLedgNo());
+    }
+
+    @Test
+    void POS취소_성공이면_나이스_취소_keyMap의_승인원장번호가_취소이력에_저장된다() throws Exception {
+        Flow f = new Flow();
+        f.cancelTarget = posCancelTarget();
+        f.originalHis = originalHis();
+
+        f.service().cancelAutoChargeWithRandomNum(cancelRanNum("KEY1"));
+
+        assertEquals("20", f.histories.get(0).getTranTypeGbcd());
+        assertEquals("LEDG-CANCEL-1", f.histories.get(0).getAprvlLedgNo());   // 충전 때 값(LEDG-CHARGE-1)이 아니라 취소 건 값
+    }
+
+    @Test
+    void POS취소_나이스_취소_실패여도_keyMap의_승인원장번호는_실패이력에_남는다() {
+        Flow f = new Flow();
+        f.cancelTarget = posCancelTarget();
+        f.originalHis = originalHis();
+        f.niceCancelAprvlNo = null;
+
+        assertThrows(AutoChargeException.class, () -> f.service().cancelAutoChargeWithRandomNum(cancelRanNum("KEY1")));
+
+        assertEquals("02", f.histories.get(0).getProcRstGbcd());
+        assertEquals("LEDG-CANCEL-1", f.histories.get(0).getAprvlLedgNo());
+    }
+
+    @Test
+    void 직접_취소_API는_나이스를_안타므로_승인원장번호는_null() throws Exception {
+        Flow f = new Flow();
+        f.originalHis = originalHis();
+        PEAAutoChargeReq.Cancel cancel = new PEAAutoChargeReq.Cancel();
+        cancel.setMcustNo("TEST0001");
+        cancel.setPaymentKey("PAYKEY-TEST-1");
+        cancel.setPayMethod("TRANSFER");
+
+        f.service().cancelAutoCharge(cancel);
+
+        assertEquals("20", f.histories.get(0).getTranTypeGbcd());
+        assertNull(f.histories.get(0).getAprvlLedgNo());
     }
 }

@@ -146,6 +146,18 @@
             <version>1.6.15</version>
         </dependency>
 
+        <!-- Redis : 충전 인증(앱 푸시/QR) 요청 임시 저장용 StringRedisTemplate (spring-data-redis 2.7.x = Spring 5.3 호환) -->
+        <dependency>
+            <groupId>org.springframework.data</groupId>
+            <artifactId>spring-data-redis</artifactId>
+            <version>2.7.18</version>
+        </dependency>
+        <dependency>
+            <groupId>io.lettuce</groupId>
+            <artifactId>lettuce-core</artifactId>
+            <version>6.1.10.RELEASE</version>
+        </dependency>
+
     </dependencies>
 
     <build>

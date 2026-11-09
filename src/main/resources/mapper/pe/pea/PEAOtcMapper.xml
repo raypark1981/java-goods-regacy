@@ -13,6 +13,8 @@
           , ISSU_DTM
           , VLID_END_DTM
           , USE_YN
+          , PTCO_ID
+          , PTCO_CH_ID
           , CRD_NO
           , RGST_ID
           , RGST_IP
@@ -27,7 +29,9 @@
           , #{issuDtm}
           , #{vlidEndDtm}
           , #{useYn}
-          , '-'
+          , #{ptcoId, jdbcType=VARCHAR}
+          , #{ptcoChId, jdbcType=VARCHAR}
+          , NVL(#{crdNo, jdbcType=VARCHAR}, '-')
           , #{rgstId}
           , #{rgstIp}
           , TO_CHAR(SYSDATE, 'YYYYMMDDHH24MISS')
@@ -36,6 +40,16 @@
           , TO_CHAR(SYSDATE, 'YYYYMMDDHH24MISS')
         )
     </insert>
+
+    <!-- 고객 카드번호 조회. 카드 정보가 없으면(행 없음/카드번호 NULL) 결과 없음 → null. CRD_NO 는 NOT NULL 이라 insert 에서 NVL 로 '-' 처리. -->
+    <select id="selectCustCrdNo" parameterType="String" resultType="String">
+        /* PEAOtcDAO.selectCustCrdNo */
+        SELECT PCM.PREP_CRD_NO
+        FROM PE_CRD_MST PCM
+        WHERE PCM.MCUST_NO = #{mcustNo}
+          AND PCM.PREP_CRD_NO IS NOT NULL
+          AND ROWNUM = 1
+    </select>
 
     <select id="selectMaxOtcCreSeq" parameterType="String" resultType="java.util.Map">
         /* PEAOtcDAO.selectMaxOtcCreSeq */

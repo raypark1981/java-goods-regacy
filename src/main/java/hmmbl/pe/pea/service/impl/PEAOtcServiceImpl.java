@@ -34,6 +34,11 @@ public class PEAOtcServiceImpl implements PEAOtcService {
     // 활성 OTC 와 값이 겹치면 다시 생성하는 최대 횟수 (20자리 중 14자리 난수라 현실적으로 1번에 끝남)
     private static final int OTC_CODE_MAX_ATTEMPTS = 10;
 
+    // OTC 발급: 참여사ID/채널ID 는 요청 헤더 oauserId(8자: ptcoId 4 + ptcoChId 4)에서 꺼낸다
+    private static final String OAUSER_ID_HEADER = "oauserId";
+    private static final int PTCO_ID_LENGTH = 4;
+    private static final int CRD_NO_MAX_BYTES = 16; // AP_CUST_OTC_CRE_HIS.CRD_NO
+
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private final PEAOtcDAO peaOtcDAO;
@@ -44,6 +49,7 @@ public class PEAOtcServiceImpl implements PEAOtcService {
         logger.debug("issueOtc start");
 
         validateCustExists(reqVO.getMcustNo());
+        fillIssueInfo(reqVO, request);
 
         LocalDateTime now = LocalDateTime.now();
         String issuDtm = now.format(DTM_FORMATTER);
@@ -61,6 +67,9 @@ public class PEAOtcServiceImpl implements PEAOtcService {
         otcVO.setIssuDtm(issuDtm);
         otcVO.setVlidEndDtm(vlidEndDtm);
         otcVO.setUseYn("N");
+        otcVO.setPtcoId(reqVO.getPtcoId());
+        otcVO.setPtcoChId(reqVO.getPtcoChId());
+        otcVO.setCrdNo(reqVO.getCrdNo());
         // 임시 확인 TODO 세션 로그인 정보(등록자ID)로 교체 필요. 현재는 임시값.
         otcVO.setRgstId(reqVO.getMcustNo());
         otcVO.setRgstIp(request.getRemoteAddr());
@@ -77,6 +86,41 @@ public class PEAOtcServiceImpl implements PEAOtcService {
 
         logger.debug("issueOtc end");
         return resVO;
+    }
+
+    /**
+     * 발급 요청의 ptcoId/ptcoChId/crdNo 를 서버에서 채운다 (클라이언트가 보내지 않는다). 못 구하면 비워 두고 발급은 계속한다.
+     * - ptcoId/ptcoChId: 요청 헤더 oauserId 의 앞 4자 / 나머지 중 최대 4자 (예: H0000001 → H000, 0001). 헤더가 없거나 4자 미만이면 둘 다 비움.
+     * - crdNo: 고객번호로 카드 마스터에서 조회. 카드가 없으면 비움(저장 시 '-').
+     */
+    void fillIssueInfo(PEAOtcReq.Issue reqVO, HttpServletRequest request) {
+        String oauserId = request == null ? null : request.getHeader(OAUSER_ID_HEADER);
+        if (oauserId != null && !oauserId.trim().isEmpty()) {
+            String trimmed = oauserId.trim();
+            String ptcoId = trimmed.length() >= PTCO_ID_LENGTH ? trimmed.substring(0, PTCO_ID_LENGTH) : null;
+            String rest = trimmed.length() > PTCO_ID_LENGTH ? trimmed.substring(PTCO_ID_LENGTH) : "";
+            String ptcoChId = rest.isEmpty() ? null : rest.substring(0, Math.min(PTCO_ID_LENGTH, rest.length()));
+            if (ptcoId == null || isOverBytes(ptcoId, PTCO_ID_LENGTH) || isOverBytes(ptcoChId, PTCO_ID_LENGTH)) {
+                logger.warn("oauserId 형식이 맞지 않아 참여사ID/채널ID 를 비워 둠 - length: {}", trimmed.length());
+            } else {
+                reqVO.setPtcoId(ptcoId);
+                reqVO.setPtcoChId(ptcoChId);
+            }
+        }
+
+        String crdNo = peaOtcDAO.selectCustCrdNo(reqVO.getMcustNo());
+        if (crdNo != null && !crdNo.trim().isEmpty()) {
+            if (isOverBytes(crdNo, CRD_NO_MAX_BYTES)) {
+                // ID 성격 값이라 자르면 틀린 값이 저장된다 - 자르지 않고 비운다.
+                logger.warn("카드번호가 컬럼 크기({} byte)를 넘어 비워 둠 - mcustNo: {}", CRD_NO_MAX_BYTES, reqVO.getMcustNo());
+            } else {
+                reqVO.setCrdNo(crdNo.trim());
+            }
+        }
+    }
+
+    private static boolean isOverBytes(String value, int maxBytes) {
+        return value != null && value.getBytes(StandardCharsets.UTF_8).length > maxBytes;
     }
 
     /** OTC 검증(사용 처리). */

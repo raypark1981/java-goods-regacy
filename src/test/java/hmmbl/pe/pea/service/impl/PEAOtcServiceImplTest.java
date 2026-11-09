@@ -26,6 +26,7 @@ public class PEAOtcServiceImplTest {
         final List<String> checkedCodes = new ArrayList<>();
         final AtomicReference<PEAOtcCreHisVO> inserted = new AtomicReference<>();
         final PEAOtcDAO dao;
+        String crdNo;   // selectCustCrdNo 가 돌려줄 카드번호 (null=카드 없음)
 
         Stub(int... activeCntByAttempt) {
             CustInfoVO cust = new CustInfoVO();
@@ -35,6 +36,8 @@ public class PEAOtcServiceImplTest {
                         switch (method.getName()) {
                             case "selectCustInfo":
                                 return cust;
+                            case "selectCustCrdNo":
+                                return crdNo;
                             case "selectActiveOtcCnt": {
                                 checkedCodes.add((String) args[0]);
                                 int i = Math.min(checkedCodes.size() - 1, activeCntByAttempt.length - 1);
@@ -51,8 +54,21 @@ public class PEAOtcServiceImplTest {
     }
 
     private HttpServletRequest request() {
+        return request(null);
+    }
+
+    /** oauserId 헤더 값을 가진 요청 (null=헤더 없음). */
+    private HttpServletRequest request(String oauserId) {
         return (HttpServletRequest) Proxy.newProxyInstance(HttpServletRequest.class.getClassLoader(),
-                new Class<?>[]{HttpServletRequest.class}, (p, m, a) -> "getRemoteAddr".equals(m.getName()) ? "127.0.0.1" : null);
+                new Class<?>[]{HttpServletRequest.class}, (p, m, a) -> {
+                    if ("getRemoteAddr".equals(m.getName())) {
+                        return "127.0.0.1";
+                    }
+                    if ("getHeader".equals(m.getName()) && "oauserId".equalsIgnoreCase((String) a[0])) {
+                        return oauserId;
+                    }
+                    return null;
+                });
     }
 
     private PEAOtcReq.Issue issueReq() {
@@ -94,5 +110,84 @@ public class PEAOtcServiceImplTest {
 
         assertEquals(10, stub.checkedCodes.size());   // OTC_CODE_MAX_ATTEMPTS
         assertNull(stub.inserted.get());              // 이력 테이블에는 아무것도 안 들어감
+    }
+
+    // ===== 발급: ptcoId/ptcoChId 는 헤더 oauserId 에서, crdNo 는 고객번호로 조회 (요청 JSON 으로 받지 않음) =====
+
+    @Test
+    void issueOtc_oauserId_8자면_앞4자_ptcoId_뒤4자_ptcoChId로_저장() throws Exception {
+        Stub stub = new Stub(0);
+
+        new PEAOtcServiceImpl(stub.dao).issueOtc(issueReq(), request("H0000001"));
+
+        assertEquals("H000", stub.inserted.get().getPtcoId());
+        assertEquals("0001", stub.inserted.get().getPtcoChId());
+    }
+
+    @Test
+    void issueOtc_oauserId가_8자보다_길면_ptcoChId는_4자까지만() throws Exception {
+        Stub stub = new Stub(0);
+
+        new PEAOtcServiceImpl(stub.dao).issueOtc(issueReq(), request("H0000001EXTRA"));
+
+        assertEquals("H000", stub.inserted.get().getPtcoId());
+        assertEquals("0001", stub.inserted.get().getPtcoChId());
+    }
+
+    @Test
+    void issueOtc_oauserId가_4자면_ptcoChId는_비운다() throws Exception {
+        Stub stub = new Stub(0);
+
+        new PEAOtcServiceImpl(stub.dao).issueOtc(issueReq(), request("H000"));
+
+        assertEquals("H000", stub.inserted.get().getPtcoId());
+        assertNull(stub.inserted.get().getPtcoChId());
+    }
+
+    @Test
+    void issueOtc_oauserId_헤더가_없거나_4자_미만이면_비우고_발급은_계속() throws Exception {
+        Stub none = new Stub(0);
+        PEAOtcResVO.Issue res = new PEAOtcServiceImpl(none.dao).issueOtc(issueReq(), request(null));
+        assertNull(none.inserted.get().getPtcoId());
+        assertNull(none.inserted.get().getPtcoChId());
+        assertEquals(20, res.getOtcBcdCd().length());
+
+        Stub blank = new Stub(0);
+        new PEAOtcServiceImpl(blank.dao).issueOtc(issueReq(), request("  "));
+        assertNull(blank.inserted.get().getPtcoId());
+
+        Stub shortId = new Stub(0);
+        new PEAOtcServiceImpl(shortId.dao).issueOtc(issueReq(), request("H00"));
+        assertNull(shortId.inserted.get().getPtcoId());
+        assertNull(shortId.inserted.get().getPtcoChId());
+    }
+
+    @Test
+    void issueOtc_카드가_있으면_crdNo_저장_없으면_비움() throws Exception {
+        Stub withCard = new Stub(0);
+        withCard.crdNo = "1234567890123456";
+        new PEAOtcServiceImpl(withCard.dao).issueOtc(issueReq(), request());
+        assertEquals("1234567890123456", withCard.inserted.get().getCrdNo());
+
+        Stub noCard = new Stub(0);
+        new PEAOtcServiceImpl(noCard.dao).issueOtc(issueReq(), request());
+        assertNull(noCard.inserted.get().getCrdNo());   // SQL 에서 NOT NULL 컬럼용 '-' 로 저장
+
+        Stub tooLong = new Stub(0);
+        tooLong.crdNo = "12345678901234567890";         // 16 byte 초과 → 자르지 않고 비움
+        new PEAOtcServiceImpl(tooLong.dao).issueOtc(issueReq(), request());
+        assertNull(tooLong.inserted.get().getCrdNo());
+    }
+
+    @Test
+    void Issue는_ptcoId_ptcoChId_crdNo를_JSON으로_받지_않는다() throws Exception {
+        String json = "{\"mcustNo\":\"TEST0001\",\"ptcoId\":\"HACK\",\"ptcoChId\":\"HACK\",\"crdNo\":\"1111222233334444\"}";
+
+        PEAOtcReq.Issue issue = new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, PEAOtcReq.Issue.class);
+
+        assertEquals("TEST0001", issue.getMcustNo());
+        assertNull(issue.getPtcoId());
+        assertNull(issue.getPtcoChId());
+        assertNull(issue.getCrdNo());
     }
 }

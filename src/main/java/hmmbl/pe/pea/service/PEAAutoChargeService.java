@@ -31,6 +31,12 @@ public interface PEAAutoChargeService {
      */
     PEAAutoChargeResVO requestAutoChargeWithRandomNum(PEAAutoChargeReq.ChargeRanNum reqVO) throws Exception;
 
+    /**
+     * POS 승인 서버(C)용 자동충전 사용취소. 난수 결제KEY 로 원 충전의 paymentKey/나이스 승인번호를 조회해 취소(토스 → 나이스)하고,
+     * 결과(RESP_CD/RESP_MSG 등)를 난수 테이블의 사용취소(40) 행에 갱신한다. 컨트롤러는 이 메서드 한 번만 호출한다.
+     */
+    PEAAutoChargeResVO cancelAutoChargeWithRandomNum(PEAAutoChargeReq.CancelRanNum reqVO) throws Exception;
+
     /** 자동충전 결제 취소 요청. NICE 포인트 충전 실패 시 토스 결제를 취소한다. */
     PEAAutoChargeResVO cancelAutoCharge(PEAAutoChargeReq.Cancel reqVO) throws Exception;
 

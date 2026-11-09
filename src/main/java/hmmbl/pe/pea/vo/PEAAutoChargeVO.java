@@ -47,6 +47,11 @@ public class PEAAutoChargeVO extends BaseVo {
     @Schema(description = "변경자IP", example = "127.0.0.1")
     private String chgpIp;
 
+    // ── 목록 조회 조건 (응답에는 채워지지 않는다) ──
+
+    @Schema(description = "[조회 조건] 목록 구분. Y=예약충전 계좌목록(등록순 정렬), 그 외=자동충전 계좌목록(자동충전 1/2순위 먼저)", hidden = true)
+    private String rsvChrgYn;
+
     // ── 계좌 삭제 가능 여부 판단용 플래그 (selectChrgAcntList 에서 계산해서 내려줌) ──
 
     @Schema(description = "자동충전 사용계좌 여부 (Y=이 계좌가 자동충전 1/2순위로 사용 중이라 삭제 불가)", example = "N")
