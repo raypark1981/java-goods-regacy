@@ -5,6 +5,7 @@ import hmmbl.pe.pea.service.dao.PEAAutoChargeDAO;
 import hmmbl.pe.pea.vo.PEAAutoChargeVO;
 import hmmbl.pe.peb.service.PEBChargeAuthPushSender;
 import hmmbl.pe.peb.service.dao.PEBChargeAuthDAO;
+import hmmbl.pe.peb.service.dao.PEBChargeLedgerDAO;
 import hmmbl.pe.peb.vo.PEBChargeAuthReq;
 import hmmbl.pe.peb.vo.PEBChargeAuthResVO;
 import org.junit.jupiter.api.BeforeEach;
@@ -57,6 +58,12 @@ public class PEBChargeAuthServiceImplTest {
         }
 
         @Override
+        public Boolean delete(String key) {
+            expiresAt.remove(key);
+            return values.remove(key) != null;
+        }
+
+        @Override
         @SuppressWarnings("unchecked")
         public ValueOperations<String, String> opsForValue() {
             return (ValueOperations<String, String>) Proxy.newProxyInstance(
@@ -74,6 +81,13 @@ public class PEBChargeAuthServiceImplTest {
                                     expiresAt.put(key, clock.now + ((Long) args[2]) * 1000L);
                                 }
                                 return null;
+                            case "setIfAbsent":
+                                if (value(key) != null) {
+                                    return false;
+                                }
+                                values.put(key, (String) args[1]);
+                                expiresAt.put(key, clock.now + ((Long) args[2]) * 1000L);
+                                return true;
                             case "get":
                                 return value(key);
                             default:
@@ -117,6 +131,46 @@ public class PEBChargeAuthServiceImplTest {
         }
     }
 
+    /** 원장 DAO 가짜. 저장한 내용을 메모리에 들고 있다가 그대로 조회해 준다. */
+    private static class StubLedgerDao implements PEBChargeLedgerDAO {
+        final Map<String, Map<String, Object>> ledgers = new HashMap<>();
+        final Map<String, Map<String, Object>> ptcs = new HashMap<>();
+        final List<String> ledgerMcustNos = new ArrayList<>();
+        boolean failOnInsert;
+
+        @Override
+        public Map<String, Object> selectChargeLedger(String mcustNo, String aprvlLedgNo) {
+            Map<String, Object> ledger = ledgers.get(aprvlLedgNo);
+            return ledger != null && mcustNo.equals(ledger.get("MCUST_NO")) ? ledger : null;
+        }
+
+        @Override
+        public Map<String, Object> selectLatestLedgerPtc(String aprvlLedgNo) {
+            return ptcs.get(aprvlLedgNo);
+        }
+
+        @Override
+        public int insertDummyLedger(String aprvlLedgNo, String mcustNo, long befRmndPnt, String regDtm) {
+            if (failOnInsert) {
+                throw new IllegalStateException("insert 실패");
+            }
+            Map<String, Object> row = new HashMap<>();
+            row.put("MCUST_NO", mcustNo);
+            row.put("BEF_RMND_PNT", new BigDecimal(befRmndPnt));
+            ledgers.put(aprvlLedgNo, row);
+            ledgerMcustNos.add(mcustNo);
+            return 1;
+        }
+
+        @Override
+        public int insertDummyLedgerPtc(String apledgPtcno, String aprvlLedgNo, long ocrnPnt, String regDtm) {
+            Map<String, Object> row = new HashMap<>();
+            row.put("OCRN_PNT", new BigDecimal(ocrnPnt));
+            ptcs.put(aprvlLedgNo, row);
+            return 1;
+        }
+    }
+
     private static class RecordingPushSender implements PEBChargeAuthPushSender {
         final List<String> sent = new ArrayList<>();
         boolean shouldFail;
@@ -155,6 +209,7 @@ public class PEBChargeAuthServiceImplTest {
     private FakeClock clock;
     private AccountDaoStub accountDao;
     private StubDao dao;
+    private StubLedgerDao ledgerDao;
     private RecordingPushSender pushSender;
     private FakeRedisTemplate redis;
     private PEBChargeAuthServiceImpl service;
@@ -164,10 +219,11 @@ public class PEBChargeAuthServiceImplTest {
         clock = new FakeClock();
         dao = new StubDao();
         accountDao = new AccountDaoStub();
+        ledgerDao = new StubLedgerDao();
         accountDao.setAccount("우리은행", "1002123457392");
         pushSender = new RecordingPushSender();
         redis = new FakeRedisTemplate(clock);
-        service = new PEBChargeAuthServiceImpl(redis, pushSender, dao, accountDao.dao) {
+        service = new PEBChargeAuthServiceImpl(redis, pushSender, dao, accountDao.dao, ledgerDao) {
             @Override
             protected long nowMillis() {
                 return clock.now;
@@ -347,5 +403,69 @@ public class PEBChargeAuthServiceImplTest {
 
         assertTrue(json.contains("\"remainSec\":0"), json);
         assertTrue(json.contains("\"status\":\"EXPIRED\""), json);
+    }
+
+    // ── 충전 실행 / 충전 결과 ──
+
+    private String approvedAuthId() throws Exception {
+        String authId = service.requestAuthPush(pushReq()).getAuthId();
+        service.approveAuthForTest(authId);
+        return authId;
+    }
+
+    @Test
+    void 인증이_끝나지_않은_요청은_충전할_수_없다() throws Exception {
+        String authId = service.requestAuthPush(pushReq()).getAuthId();
+
+        assertThrows(IllegalStateException.class, () -> service.executeCharge(authId));
+        assertTrue(ledgerDao.ledgers.isEmpty());
+    }
+
+    @Test
+    void 인증이_끝나면_충전하고_승인원장번호를_돌려주며_결과는_충전전_충전후를_담는다() throws Exception {
+        String authId = approvedAuthId();
+
+        String aprvlLedgNo = service.executeCharge(authId).getAprvlLedgNo();
+        PEBChargeAuthResVO.ChargeResult result = service.getChargeResult("TEST0001", aprvlLedgNo);
+
+        assertEquals(1, ledgerDao.ledgers.size());
+        assertEquals(100000L, result.getChargeAmount());
+        assertEquals(PEBChargeAuthServiceImpl.DUMMY_BEFORE_PNT, result.getBeforePnt());
+        assertEquals(PEBChargeAuthServiceImpl.DUMMY_BEFORE_PNT + 100000L, result.getAfterPnt());
+        assertEquals(aprvlLedgNo, result.getAprvlLedgNo());
+    }
+
+    @Test
+    void 같은_인증으로_여러번_불러도_충전은_한번만_되고_같은_번호를_돌려준다() throws Exception {
+        String authId = approvedAuthId();
+
+        String first = service.executeCharge(authId).getAprvlLedgNo();
+        String second = service.executeCharge(authId).getAprvlLedgNo();
+
+        assertEquals(first, second);
+        assertEquals(1, ledgerDao.ledgerMcustNos.size());
+    }
+
+    @Test
+    void 충전이_실패하면_잠금을_풀어서_다시_시도할_수_있다() throws Exception {
+        String authId = approvedAuthId();
+        ledgerDao.failOnInsert = true;
+        assertThrows(IllegalStateException.class, () -> service.executeCharge(authId));
+
+        ledgerDao.failOnInsert = false;
+        String aprvlLedgNo = service.executeCharge(authId).getAprvlLedgNo();
+
+        assertNotNull(aprvlLedgNo);
+        assertEquals(1, ledgerDao.ledgers.size());
+    }
+
+    @Test
+    void 충전결과는_다른_고객의_번호나_없는_번호면_예외이고_필수값이_없어도_예외() throws Exception {
+        String aprvlLedgNo = service.executeCharge(approvedAuthId()).getAprvlLedgNo();
+
+        assertThrows(IllegalStateException.class, () -> service.getChargeResult("OTHER001", aprvlLedgNo));
+        assertThrows(IllegalStateException.class, () -> service.getChargeResult("TEST0001", "999"));
+        assertThrows(IllegalArgumentException.class, () -> service.getChargeResult("TEST0001", ""));
+        assertThrows(IllegalArgumentException.class, () -> service.getChargeResult(null, aprvlLedgNo));
     }
 }

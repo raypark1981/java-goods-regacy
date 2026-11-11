@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+    "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<mapper namespace="hmmbl.pe.peb.service.dao.PEBChargeLedgerDAO">
+
+    <!-- 충전 직전 잔액. 다른 고객의 원장번호를 넣어도 안 나오도록 MCUST_NO 로 한정한다. -->
+    <select id="selectChargeLedger" resultType="java.util.Map">
+        /* PEBChargeLedgerDAO.selectChargeLedger */
+        SELECT
+            APRVL_LEDG_NO
+          , BEF_RMND_PNT
+        FROM
+            AP_TRAN_LEDG_DTL
+        WHERE
+            APRVL_LEDG_NO = #{aprvlLedgNo}
+            AND MCUST_NO = #{mcustNo}
+            AND TRAN_TYPE_GBCD = '10'
+    </select>
+
+    <!-- 그 거래로 발생한 포인트. 한 거래에 여러 건이 있으면 가장 최근 1건만 쓴다. -->
+    <select id="selectLatestLedgerPtc" resultType="java.util.Map">
+        /* PEBChargeLedgerDAO.selectLatestLedgerPtc */
+        SELECT
+            OCRN_PNT
+        FROM (
+            SELECT
+                OCRN_PNT
+            FROM
+                AP_TRAN_LEDG_PTC_DTL
+            WHERE
+                APRVL_LEDG_NO = #{aprvlLedgNo}
+            ORDER BY
+                REG_DTM DESC
+        )
+        WHERE ROWNUM = 1
+    </select>
+
+    <insert id="insertDummyLedger">
+        /* PEBChargeLedgerDAO.insertDummyLedger */
+        INSERT INTO AP_TRAN_LEDG_DTL (APRVL_LEDG_NO, MCUST_NO, TRAN_TYPE_GBCD, BEF_RMND_PNT, REG_DTM)
+        VALUES (#{aprvlLedgNo}, #{mcustNo}, '10', #{befRmndPnt}, #{regDtm})
+    </insert>
+
+    <insert id="insertDummyLedgerPtc">
+        /* PEBChargeLedgerDAO.insertDummyLedgerPtc */
+        INSERT INTO AP_TRAN_LEDG_PTC_DTL (APLEDG_PTCNO, APRVL_LEDG_NO, OCRN_PNT, REG_DTM)
+        VALUES (#{apledgPtcno}, #{aprvlLedgNo}, #{ocrnPnt}, #{regDtm})
+    </insert>
+
+</mapper>

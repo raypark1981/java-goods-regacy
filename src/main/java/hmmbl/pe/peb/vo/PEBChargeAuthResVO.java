@@ -50,4 +50,33 @@ public class PEBChargeAuthResVO {
         @Schema(description = "인증 남은 시간(초). 승인/만료면 0", example = "200")
         private Integer remainSec;
     }
+
+    @Schema(description = "충전 실행 결과")
+    @Getter
+    @Setter
+    public static class Charge extends BaseVo {
+        private static final long serialVersionUID = 1L;
+
+        @Schema(description = "승인원장번호. 충전 완료 화면이 이 값으로 충전 전/후 포인트를 조회한다", example = "202611111746172571")
+        private String aprvlLedgNo;
+    }
+
+    @Schema(description = "충전 결과(충전 완료 화면용)")
+    @Getter
+    @Setter
+    public static class ChargeResult extends BaseVo {
+        private static final long serialVersionUID = 1L;
+
+        @Schema(description = "승인원장번호", example = "202611111746172571")
+        private String aprvlLedgNo;
+
+        @Schema(description = "충전된 포인트(OCRN_PNT)", example = "100000")
+        private Long chargeAmount;
+
+        @Schema(description = "충전 전 포인트(BEF_RMND_PNT)", example = "2000")
+        private Long beforePnt;
+
+        @Schema(description = "충전 후 포인트(충전 전 + 충전된 포인트)", example = "102000")
+        private Long afterPnt;
+    }
 }

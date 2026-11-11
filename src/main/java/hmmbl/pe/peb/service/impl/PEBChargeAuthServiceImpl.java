@@ -7,6 +7,7 @@ import hmmbl.pe.pea.vo.PEAAutoChargeVO;
 import hmmbl.pe.peb.service.PEBChargeAuthPushSender;
 import hmmbl.pe.peb.service.PEBChargeAuthService;
 import hmmbl.pe.peb.service.dao.PEBChargeAuthDAO;
+import hmmbl.pe.peb.service.dao.PEBChargeLedgerDAO;
 import hmmbl.pe.peb.vo.PEBChargeAuthReq;
 import hmmbl.pe.peb.vo.PEBChargeAuthResVO;
 import lombok.RequiredArgsConstructor;
@@ -16,6 +17,7 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 import java.time.ZoneId;
@@ -25,6 +27,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -70,10 +73,13 @@ public class PEBChargeAuthServiceImpl implements PEBChargeAuthService {
     // 임시 확인 TODO 앱이 인증 화면을 여는 실제 딥링크 형식으로 교체
     private static final String DEEP_LINK_PREFIX = "hpoint://charge-auth?authId=";
 
+    // [로컬 더미 충전] 충전 직전 포인트로 쓰는 고정값. 회사에서는 실제 충전 처리가 원장에 쌓은 값이 나온다.
+    static final long DUMMY_BEFORE_PNT = 2000L;
+
     private static final DateTimeFormatter PUSH_DATE_FORMAT = DateTimeFormatter.ofPattern("yyyy.MM.dd");
 
     // Redis 에 JSON 으로 저장되는 인증 요청(Map)의 키: mcustNo, chrgAmt, acntSeq, dbStartDtm(인증 시작 DB 시각, yyyyMMddHHmmss),
-    // createdAtMillis(인증 시작 WAS 시각 - 남은 시간/만료 계산용), status, approvedCertSeq, testApproved([테스트용] 앱 인증 없이 승인)
+    // createdAtMillis(인증 시작 WAS 시각 - 남은 시간/만료 계산용), status, approvedCertSeq, testApproved([테스트용] 앱 인증 없이 승인), aprvlLedgNo(충전이 끝난 뒤 승인원장번호)
 
     // 인증 요청/쓴 인증 row 표시를 잠깐 저장하는 Redis
     private final StringRedisTemplate redisTemplate;
@@ -81,6 +87,8 @@ public class PEBChargeAuthServiceImpl implements PEBChargeAuthService {
     private final PEBChargeAuthDAO dao;
     // 연동계좌(은행명/계좌번호) 조회용. 푸시 문구에 쓸 계좌 정보를 요청값이 아니라 DB 에서 가져온다.
     private final PEAAutoChargeDAO peaAutoChargeDAO;
+    // 충전 원장(충전 전/후 포인트) 조회, 로컬 더미 충전의 원장 저장용
+    private final PEBChargeLedgerDAO ledgerDao;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
 
@@ -169,6 +177,88 @@ public class PEBChargeAuthServiceImpl implements PEBChargeAuthService {
         }
 
         return toStatus(authId, map, now);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public PEBChargeAuthResVO.Charge executeCharge(String authId) throws Exception {
+        Map<String, Object> map = getAuthMap(authId);
+
+        // 인증이 끝난 요청만 충전할 수 있다. (화면이 직접 부르더라도 서버가 다시 확인)
+        if (!STATUS_APPROVED.equals(map.get("status"))) {
+            throw new IllegalStateException("인증이 완료되지 않은 요청은 충전할 수 없습니다.");
+        }
+
+        // 이미 충전이 끝난 요청이면 충전을 또 하지 않고 같은 승인원장번호를 돌려준다. (재시도/새로고침 대비)
+        if (map.get("aprvlLedgNo") != null) {
+            return toCharge((String) map.get("aprvlLedgNo"));
+        }
+
+        // 동시에 두 번 들어와도 충전은 한 번만 하도록, 인증 요청번호 단위로 잠금을 잡은 쪽만 충전한다.
+        String lockKey = String.format("%s:event:authcharge", authId);
+        Boolean locked = redisTemplate.opsForValue().setIfAbsent(lockKey, "1", KEEP_AFTER_APPROVED_SEC, TimeUnit.SECONDS);
+        if (!Boolean.TRUE.equals(locked)) {
+            // 다른 요청이 충전 중이거나 방금 끝났다. 끝났다면 그 결과를 돌려준다.
+            Map<String, Object> latestMap = getAuthMap(authId);
+            if (latestMap.get("aprvlLedgNo") != null) {
+                return toCharge((String) latestMap.get("aprvlLedgNo"));
+            }
+            throw new IllegalStateException("충전을 처리하고 있어요. 잠시 후 다시 확인해주세요.");
+        }
+
+        try {
+            // TODO 로컬 더미 충전: 실제 충전(토스 빌링키 결제, 포인트 적립)을 부르는 자리. 지금은 원장에 충전 내역만 직접 쌓는다.
+            // 회사에서는 이 블록을 실제 충전 처리 호출로 바꾸고, 그 결과로 받은 승인원장번호를 아래 aprvlLedgNo 에 넣으면 된다.
+            String mcustNo = (String) map.get("mcustNo");
+            long chargeAmount = longOf(map, "chrgAmt");
+            String dbNow = dao.selectDbNow();
+            String aprvlLedgNo = dbNow + String.format("%04d", ThreadLocalRandom.current().nextInt(10000));
+
+            ledgerDao.insertDummyLedger(aprvlLedgNo, mcustNo, DUMMY_BEFORE_PNT, dbNow);
+            ledgerDao.insertDummyLedgerPtc(aprvlLedgNo + "01", aprvlLedgNo, chargeAmount, dbNow);
+
+            map.put("aprvlLedgNo", aprvlLedgNo);
+            redisUpdateAuth(authId, map, KEEP_AFTER_APPROVED_SEC);
+            logger.info("충전 완료 - mcustNo: {}, authId: {}, aprvlLedgNo: {}, chargeAmount: {}", mcustNo, authId, aprvlLedgNo, chargeAmount);
+
+            return toCharge(aprvlLedgNo);
+        } catch (Exception e) {
+            // 충전이 안 됐으니 잠금을 풀어서 [다시 시도]가 가능하게 한다. (DB 저장은 롤백된다)
+            redisTemplate.delete(lockKey);
+            throw e;
+        }
+    }
+
+    @Override
+    public PEBChargeAuthResVO.ChargeResult getChargeResult(String mcustNo, String aprvlLedgNo) throws Exception {
+        if (isBlank(mcustNo) || isBlank(aprvlLedgNo)) {
+            throw new IllegalArgumentException("고객번호와 승인원장번호는 필수입니다.");
+        }
+
+        // 고객번호로 한정해서 조회한다. (남의 승인원장번호를 넣어도 이 고객의 충전 건이 아니면 안 나온다)
+        Map<String, Object> ledger = ledgerDao.selectChargeLedger(mcustNo, aprvlLedgNo);
+        Map<String, Object> ledgerPtc = ledgerDao.selectLatestLedgerPtc(aprvlLedgNo);
+
+        if (ledger == null || ledgerPtc == null) {
+            throw new IllegalStateException("충전 내역을 찾을 수 없습니다.");
+        }
+
+        // Oracle NUMBER 는 BigDecimal 등으로 오기 때문에 Number 로 받는다. 키는 컬럼명 그대로 대문자
+        long beforePnt = ((Number) ledger.get("BEF_RMND_PNT")).longValue();
+        long chargeAmount = ((Number) ledgerPtc.get("OCRN_PNT")).longValue();
+
+        PEBChargeAuthResVO.ChargeResult resVO = new PEBChargeAuthResVO.ChargeResult();
+        resVO.setAprvlLedgNo(aprvlLedgNo);
+        resVO.setChargeAmount(chargeAmount);
+        resVO.setBeforePnt(beforePnt);
+        resVO.setAfterPnt(beforePnt + chargeAmount);
+        return resVO;
+    }
+
+    private PEBChargeAuthResVO.Charge toCharge(String aprvlLedgNo) {
+        PEBChargeAuthResVO.Charge resVO = new PEBChargeAuthResVO.Charge();
+        resVO.setAprvlLedgNo(aprvlLedgNo);
+        return resVO;
     }
 
     // 인증 완료 여부: 테스트 승인이거나, 인증 시작 이후 이 고객의 간편인증 이력이 한 건이라도 있으면 완료.

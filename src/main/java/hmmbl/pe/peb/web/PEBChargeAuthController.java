@@ -83,4 +83,30 @@ public class PEBChargeAuthController extends BaseController {
             return ResultData.fail(e.getMessage());
         }
     }
+
+    /** 인증이 끝난 요청으로 충전 실행. 응답의 승인원장번호로 충전 완료 화면이 충전 전/후 포인트를 조회한다. */
+    @Operation(summary = "충전 실행", description = "인증이 완료(APPROVED)된 요청으로 충전하고 승인원장번호를 반환한다. 같은 요청번호로 다시 불러도 충전은 한 번만 된다.")
+    @RequestMapping(value = "/chargeExecute.nhd", method = RequestMethod.POST)
+    @ResponseBody
+    public ResultData<PEBChargeAuthResVO.Charge> executeCharge(@RequestBody PEBChargeAuthReq.AuthId reqVO) {
+        try {
+            return ResultData.success(pebChargeAuthService.executeCharge(reqVO.getAuthId()));
+        } catch (Exception e) {
+            logger.error("충전 실행 실패 - authId: {}", reqVO.getAuthId(), e);
+            return ResultData.fail(e.getMessage());
+        }
+    }
+
+    /** 충전 완료 화면용: 승인원장번호로 충전된 포인트와 충전 전/후 포인트 조회. */
+    @Operation(summary = "충전 결과 조회", description = "승인원장번호로 충전된 포인트, 충전 전/후 포인트를 반환한다.")
+    @RequestMapping(value = "/chargeResult.nhd", method = RequestMethod.POST)
+    @ResponseBody
+    public ResultData<PEBChargeAuthResVO.ChargeResult> getChargeResult(@RequestBody PEBChargeAuthReq.ChargeResult reqVO) {
+        try {
+            return ResultData.success(pebChargeAuthService.getChargeResult(reqVO.getMcustNo(), reqVO.getAprvlLedgNo()));
+        } catch (Exception e) {
+            logger.error("충전 결과 조회 실패 - aprvlLedgNo: {}", reqVO.getAprvlLedgNo(), e);
+            return ResultData.fail(e.getMessage());
+        }
+    }
 }

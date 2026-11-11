@@ -36,4 +36,17 @@ public class PEBChargeAuthReq {
         @Schema(description = "충전 인증 요청번호 (푸시 발송 응답으로 받은 값)", example = "9b2f6a1e-...")
         private String authId;
     }
+
+    @Schema(description = "충전 결과(충전 전/후 포인트) 조회 요청")
+    @Getter
+    @Setter
+    public static class ChargeResult extends BaseVo {
+        private static final long serialVersionUID = 1L;
+
+        @Schema(description = "통합회원번호", example = "TEST0001")
+        private String mcustNo;
+
+        @Schema(description = "승인원장번호 (충전 실행 응답으로 받은 값)", example = "202611111746172571")
+        private String aprvlLedgNo;
+    }
 }
