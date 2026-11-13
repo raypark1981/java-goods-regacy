@@ -5,6 +5,7 @@ import hmmbl.pe.pea.exception.AutoChargeException;
 import hmmbl.pe.pea.service.PEAAutoChargeService;
 import hmmbl.pe.pea.service.dao.PEAAutoChargeDAO;
 import hmmbl.pe.pea.service.dao.PEAOtcDAO;
+import hmmbl.pe.pea.AutoChargeAmtType;
 import hmmbl.pe.pea.util.PEAAutoChargeUtil;
 import hmmbl.pe.pea.vo.CustInfoVO;
 import hmmbl.pe.pea.vo.PEAAutoChargeReq;
@@ -313,9 +314,10 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         // 최대충전가능금액으로 그대로 쓰면 된다. 행이 없으면(포인트 이력 없음) 0으로 처리한다.
         Integer avlbPnt = peaAutoChargeDAO.selectAvlbPnt(reqVO.getMcustNo());
         int maxChargeableAmt = avlbPnt == null ? 0 : avlbPnt;
-        int chargeAmt = PEAAutoChargeUtil.calculateChargeAmount(reqVO.getChargeAmt(), maxChargeableAmt);
-        logger.info("자동충전 금액 산정 완료 - mcustNo: {}, 요청금액: {}, 최대충전가능금액(가용포인트): {}, 충전금액: {}",
-                reqVO.getMcustNo(), reqVO.getChargeAmt(), maxChargeableAmt, chargeAmt);
+        // 산정 방식은 요청 경로가 정한다: /autoCharge = EXACT(요청금액 그대로, 1,000원 단위 검증), /autoChargePos = ROUND_UP_10K(1만 원 단위 올림)
+        int chargeAmt = PEAAutoChargeUtil.calculateChargeAmount(reqVO.getChargeAmtType(), reqVO.getChargeAmt(), maxChargeableAmt);
+        logger.info("자동충전 금액 산정 완료 - mcustNo: {}, 방식: {}, 요청금액: {}, 최대충전가능금액(가용포인트): {}, 충전금액: {}",
+                reqVO.getMcustNo(), reqVO.getChargeAmtType(), reqVO.getChargeAmt(), maxChargeableAmt, chargeAmt);
 
         JSONObject tossPayment;
         try {
@@ -497,6 +499,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         charge.setCustomerName(custInfo.getCustNm());
         charge.setStlmKey(reqVO.getStlmKey());   // 이후 requestAutoCharge 가 이 키로 난수 테이블에 결과를 갱신
         charge.setOrderId(POS_ORDER_ID_PREFIX + reqVO.getStlmKey());
+        charge.setChargeAmtType(AutoChargeAmtType.ROUND_UP_10K);   // POS 는 기존대로 1만 원 단위 올림
         logger.info("자동충전(POS) 대상 조회 - mcustNo: {}, 충전요청금액: {}", charge.getMcustNo(), charge.getChargeAmt());
 
         logger.debug("selectAutoChrgTargetInfo end");

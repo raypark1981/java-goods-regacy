@@ -32,8 +32,14 @@ public class PEAAutoChargeVO extends BaseVo {
     @Schema(description = "계좌번호", hidden = true)
     private String acntNo;
 
-    @Schema(description = "은행계좌이름", example = "카카오뱅크")
+    @Schema(description = "은행명. 목록 조회에서는 은행 코드명(CM_CD_MST BANK_GBCD 의 CD_NM)을 내려주고, 코드를 못 찾으면 저장된 이름", example = "우리은행")
     private String bankAcntNm;
+
+    @Schema(description = "[목록 조회 응답] 은행 로고 파일명 (CM_CD_MST BANK_GBCD 의 CD_MST_1_RMRK). 코드를 못 찾으면 null", example = "woori.png")
+    private String imgNm;
+
+    @Schema(description = "[목록 조회 응답] 은행 로고 이미지 경로 (CM_CD_MST BANK_GBCD 의 CD_MST_2_RMRK). 코드를 못 찾으면 null", example = "/upload/images_/bank/woori.png")
+    private String imgPath;
 
     @Schema(description = "등록자ID", example = "M0000000001")
     private String rgstId;

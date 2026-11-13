@@ -1,6 +1,7 @@
 package hmmbl.pe.pea.vo;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import hmmbl.pe.pea.AutoChargeAmtType;
 import hmfrnt.web.BaseVo;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Getter;
@@ -58,6 +59,11 @@ public class PEAAutoChargeReq {
 
         @JsonIgnore
         private String orderId;       // 토스 주문ID. POS 는 POS_+결제KEY 로 고정(재호출 이중결제 방지), 그 외엔 서버가 자동 생성
+
+        // 금액 산정 방식. 기본은 EXACT(요청금액 그대로, 1,000원 단위 검증). POS 경로(selectAutoChrgTargetInfo)만 ROUND_UP_10K 로 바꾼다.
+        // 클라이언트가 JSON 으로 올림 방식을 고르지 못하게 @JsonIgnore.
+        @JsonIgnore
+        private AutoChargeAmtType chargeAmtType = AutoChargeAmtType.EXACT;
     }
 
     /** POS 승인 서버(C)가 호출하는 자동충전 요청(난수 결제KEY). 충전금액은 받지 않고 결제KEY로 DB(AP_AUTO_CHRG_REQN_HIS)에서 조회한다. */

@@ -73,14 +73,20 @@ public class PEAPtcoOrderSheetServiceImpl implements PEAPtcoOrderSheetService {
      * 1순위 계좌 정보가 없으면 null (응답에서 linkAcnt가 빠진다).
      */
     private PEAPtcoOrderSheetResVO.LinkAcnt buildLinkAcnt(PEAAutoChrgReqDtlVO autoChrgVO) {
-        if (autoChrgVO.getPty1BankAcntNm() == null) {
+        // 은행명은 계좌에 저장된 이름("우리")이 아니라 은행 코드명(BANK_GBCD → "우리은행")으로 내려준다. 코드명을 못 찾으면 저장된 이름을 쓴다.
+        String bankName = isBlank(autoChrgVO.getPty1BankCdNm()) ? autoChrgVO.getPty1BankAcntNm() : autoChrgVO.getPty1BankCdNm();
+        if (bankName == null) {
             return null;
         }
 
         PEAPtcoOrderSheetResVO.LinkAcnt linkAcnt = new PEAPtcoOrderSheetResVO.LinkAcnt();
-        linkAcnt.setBankAcntNm(autoChrgVO.getPty1BankAcntNm());
+        linkAcnt.setBankAcntNm(bankName);
         linkAcnt.setAcntNoLast4(extractLast4(autoChrgVO.getPty1AcntNo()));
         return linkAcnt;
+    }
+
+    private boolean isBlank(String value) {
+        return value == null || value.trim().isEmpty();
     }
 
     private String extractLast4(String acntNo) {

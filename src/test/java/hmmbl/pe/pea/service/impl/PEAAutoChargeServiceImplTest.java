@@ -1,5 +1,6 @@
 package hmmbl.pe.pea.service.impl;
 
+import hmmbl.pe.pea.AutoChargeAmtType;
 import hmmbl.pe.pea.vo.CustInfoVO;
 import hmmbl.pe.pea.vo.PEAAutoChargeVO;
 import hmmbl.pe.pea.vo.PEAAutoChargeReq;
@@ -349,6 +350,7 @@ public class PEAAutoChargeServiceImplTest {
         assertNull(charge.getAcntSeq());                               // 계좌는 지정 안 함 → requestAutoCharge 가 1순위 사용
         assertEquals("POS_POSKEY00000000000001", charge.getOrderId()); // 결제KEY 로 orderId 고정(재호출 이중결제 방지)
         assertEquals("POSKEY00000000000001", charge.getStlmKey());     // 이후 requestAutoCharge 가 이 키로 난수 테이블 갱신
+        assertEquals(AutoChargeAmtType.ROUND_UP_10K, charge.getChargeAmtType()); // POS 는 1만 원 단위 올림
     }
 
     @Test
@@ -563,6 +565,7 @@ public class PEAAutoChargeServiceImplTest {
         PEAAutoChargeReq.Charge c = new PEAAutoChargeReq.Charge();
         c.setMcustNo("TEST0001");
         c.setChargeAmt(2000);        // 1만원 단위 올림 → 10000
+        c.setChargeAmtType(AutoChargeAmtType.ROUND_UP_10K);   // POS 경로가 selectAutoChrgTargetInfo 에서 채우는 값
         c.setStlmKey(stlmKey);
         c.setOrderId(stlmKey == null ? null : "POS_" + stlmKey);
         return c;
@@ -663,6 +666,54 @@ public class PEAAutoChargeServiceImplTest {
         PEAAutoChargeResVO res = f.service().requestAutoCharge(posCharge("KEY6"));
 
         assertEquals("PAYKEY-TEST-1", res.getPaymentKey());          // 결제 성공은 되돌리지 않음(로그만)
+    }
+
+    // ===== 금액 산정 방식: /autoCharge = EXACT(요청금액 그대로, 1,000원 단위 서버 검증) / /autoChargePos = ROUND_UP_10K =====
+
+    private PEAAutoChargeReq.Charge generalCharge(int chargeAmt) {
+        PEAAutoChargeReq.Charge c = new PEAAutoChargeReq.Charge();   // chargeAmtType 기본값 = EXACT
+        c.setMcustNo("TEST0001");
+        c.setChargeAmt(chargeAmt);
+        return c;
+    }
+
+    @Test
+    void 일반요청은_기본이_EXACT이고_클라이언트_JSON으로_방식을_바꿀_수_없다() throws Exception {
+        PEAAutoChargeReq.Charge charge = new ObjectMapper().readValue(
+                "{\"mcustNo\":\"TEST0001\",\"chargeAmt\":3000,\"chargeAmtType\":\"ROUND_UP_10K\"}", PEAAutoChargeReq.Charge.class);
+
+        assertEquals(AutoChargeAmtType.EXACT, charge.getChargeAmtType());   // @JsonIgnore - 올림 방식은 서버만 정한다
+    }
+
+    @Test
+    void 일반요청_EXACT_요청금액_그대로_충전한다() throws Exception {
+        Flow f = new Flow();
+
+        PEAAutoChargeResVO res = f.service().requestAutoCharge(generalCharge(3000));   // 1만원 단위로 올리지 않음
+
+        assertEquals(3000, f.histories.get(0).getRealChrgAmt());
+        assertEquals("PAYKEY-TEST-1", res.getPaymentKey());
+    }
+
+    @Test
+    void 일반요청_EXACT_1000원_단위가_아니면_토스를_호출하지_않고_예외() {
+        Flow f = new Flow();
+
+        assertThrows(IllegalArgumentException.class, () -> f.service().requestAutoCharge(generalCharge(1500)));
+        assertThrows(IllegalArgumentException.class, () -> f.service().requestAutoCharge(generalCharge(500)));
+        assertThrows(IllegalArgumentException.class, () -> f.service().requestAutoCharge(generalCharge(0)));
+        assertThrows(IllegalArgumentException.class, () -> f.service().requestAutoCharge(generalCharge(-1000)));
+        assertTrue(f.postedUrls.isEmpty());
+    }
+
+    @Test
+    void 일반요청_EXACT_최대충전가능금액을_넘으면_한도에_맞추지_않고_예외() {
+        Flow f = new Flow();
+        f.avlbPnt = 5000;
+
+        assertThrows(IllegalArgumentException.class, () -> f.service().requestAutoCharge(generalCharge(6000)));
+        assertTrue(f.postedUrls.isEmpty());
+        assertDoesNotThrow(() -> f.service().requestAutoCharge(generalCharge(5000)));   // 딱 맞으면 충전
     }
 
     // ===== truncateBytes: 컬럼이 BYTE 크기라 한글은 글자 수가 아니라 바이트 기준으로 자른다 =====

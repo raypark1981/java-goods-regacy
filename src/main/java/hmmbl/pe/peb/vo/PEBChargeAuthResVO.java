@@ -31,7 +31,7 @@ public class PEBChargeAuthResVO {
         @Schema(description = "앱 푸시 문구", example = "충전을 위한 인증 요청이 도착했어요. ...")
         private String pushMessage;
 
-        @Schema(description = "QR로 만들 값 / 푸시 딥링크 (더미 값. 앱이 이 값으로 인증 화면을 연다는 가정)", example = "hpoint://charge-auth?authId=...")
+        @Schema(description = "QR(바코드)로 만들 값. msg=앱에 보여줄 문구(퍼센트 인코딩), vlidEndDtm=인증 만료 시각(yyyyMMddHHmmss)", example = "hpoint://chrgAuthPtnr?msg=2026.11.11%20%EB%93%B1%EB%A1%9D...&vlidEndDtm=20261111100300")
         private String qrValue;
     }
 
@@ -49,6 +49,9 @@ public class PEBChargeAuthResVO {
 
         @Schema(description = "인증 남은 시간(초). 승인/만료면 0", example = "200")
         private Integer remainSec;
+
+        @Schema(description = "QR(바코드)로 만들 값. 인증 대기(PENDING)일 때만 내려간다. 푸시 응답의 qrValue 와 같은 값", example = "hpoint://chrgAuthPtnr?msg=...&vlidEndDtm=20261111100300")
+        private String qrValue;
     }
 
     @Schema(description = "충전 실행 결과")

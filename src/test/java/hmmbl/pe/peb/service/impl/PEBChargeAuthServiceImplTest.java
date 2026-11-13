@@ -23,6 +23,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -254,10 +255,58 @@ public class PEBChargeAuthServiceImplTest {
         assertEquals(1, accountDao.lastFilter.getAcntSeq());
 
         assertEquals(1, pushSender.sent.size());
-        assertTrue(pushSender.sent.get(0).contains(res.getQrValue()), pushSender.sent.get(0));
+        // 푸시 딥링크는 authId 기반이고, QR 값은 따로 만든다
+        assertTrue(pushSender.sent.get(0).contains("hpoint://charge-auth?authId=" + res.getAuthId()), pushSender.sent.get(0));
 
         // 인증 시작 기준은 WAS 가 아니라 DB 시각이어야 한다
         assertTrue(redis.value(res.getAuthId() + ":event:authpush").contains("\"dbStartDtm\":\"20261103100000\""));
+    }
+
+    @Test
+    void QR값은_chrgAuthPtnr_주소에_인코딩한_문구와_만료시각_yyyyMMddHHmmss를_담는다() throws Exception {
+        String qrValue = service.requestAuthPush(pushReq()).getQrValue();
+
+        String prefix = "hpoint://chrgAuthPtnr?msg=";
+        assertTrue(qrValue.startsWith(prefix), qrValue);
+
+        int endDtmAt = qrValue.indexOf("&vlidEndDtm=");
+        String msg = java.net.URLDecoder.decode(qrValue.substring(prefix.length(), endDtmAt), "UTF-8");
+
+        // 계좌는 우리은행 1002123457392 → 끝 3자리 392. 날짜는 오늘이라 앞부분만 확인한다
+        assertTrue(msg.matches("\\d{4}\\.\\d{2}\\.\\d{2} 등록하신\\n우리은행\\(392\\) 계좌에서 100,000원을 충전합니다\\."), msg);
+        assertFalse(qrValue.contains(" "), qrValue);
+        assertFalse(qrValue.contains("+"), qrValue);
+        // 인증 시작 DB 시각 20261103100000 + 유효시간 180초
+        assertTrue(qrValue.endsWith("&vlidEndDtm=20261103100300"), qrValue);
+    }
+
+    @Test
+    void QR값은_은행명이_없거나_계좌가_짧아도_만들어진다() throws Exception {
+        accountDao.setAccount(null, "12");
+
+        String qrValue = service.requestAuthPush(pushReq()).getQrValue();
+        String msg = java.net.URLDecoder.decode(qrValue.substring(qrValue.indexOf("msg=") + 4, qrValue.indexOf("&vlidEndDtm=")), "UTF-8");
+
+        assertTrue(msg.contains("\n 계좌에서 100,000원을 충전합니다."), msg);
+    }
+
+    @Test
+    void 상태조회는_인증대기일때만_푸시때_만든_QR값을_내려주고_승인_만료에는_뺀다() throws Exception {
+        PEBChargeAuthResVO.Push push = service.requestAuthPush(pushReq());
+
+        assertEquals(push.getQrValue(), service.getAuthStatus(push.getAuthId()).getQrValue());
+
+        // 응답 JSON 에도 실려야 한다
+        assertTrue(new ObjectMapper().writeValueAsString(service.getAuthStatus(push.getAuthId())).contains("hpoint://chrgAuthPtnr"));
+
+        // 승인되면 QR 이 필요 없어서 빠진다
+        service.approveAuthForTest(push.getAuthId());
+        assertNull(service.getAuthStatus(push.getAuthId()).getQrValue());
+
+        // 만료돼도 빠진다
+        String expiredAuthId = service.requestAuthPush(pushReq()).getAuthId();
+        clock.advanceSec(PEBChargeAuthServiceImpl.VALID_SEC);
+        assertNull(service.getAuthStatus(expiredAuthId).getQrValue());
     }
 
     @Test

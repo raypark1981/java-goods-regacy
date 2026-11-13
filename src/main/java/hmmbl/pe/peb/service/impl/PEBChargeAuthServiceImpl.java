@@ -19,7 +19,10 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.io.UnsupportedEncodingException;
+import java.net.URLEncoder;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
@@ -76,10 +79,15 @@ public class PEBChargeAuthServiceImpl implements PEBChargeAuthService {
     // [로컬 더미 충전] 충전 직전 포인트로 쓰는 고정값. 회사에서는 실제 충전 처리가 원장에 쌓은 값이 나온다.
     static final long DUMMY_BEFORE_PNT = 2000L;
 
+    // QR(바코드)로 만들 값의 주소: hpoint://chrgAuthPtnr?msg={앱에 보여줄 문구}&vlidEndDtm={인증 만료 시각}
+    private static final String QR_VALUE_PREFIX = "hpoint://chrgAuthPtnr";
+    // 만료 시각(vlidEndDtm) 형식. OTC 발급(PEAOtcServiceImpl)이 쓰는 형식과 같다.
+    private static final DateTimeFormatter DTM_FORMAT = DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
+
     private static final DateTimeFormatter PUSH_DATE_FORMAT = DateTimeFormatter.ofPattern("yyyy.MM.dd");
 
     // Redis 에 JSON 으로 저장되는 인증 요청(Map)의 키: mcustNo, chrgAmt, acntSeq, dbStartDtm(인증 시작 DB 시각, yyyyMMddHHmmss),
-    // createdAtMillis(인증 시작 WAS 시각 - 남은 시간/만료 계산용), status, approvedCertSeq, testApproved([테스트용] 앱 인증 없이 승인), aprvlLedgNo(충전이 끝난 뒤 승인원장번호)
+    // createdAtMillis(인증 시작 WAS 시각 - 남은 시간/만료 계산용), qrValue(QR 으로 만들 값), status, approvedCertSeq, testApproved([테스트용] 앱 인증 없이 승인), aprvlLedgNo(충전이 끝난 뒤 승인원장번호)
 
     // 인증 요청/쓴 인증 row 표시를 잠깐 저장하는 Redis
     private final StringRedisTemplate redisTemplate;
@@ -114,12 +122,18 @@ public class PEBChargeAuthServiceImpl implements PEBChargeAuthService {
         PEAAutoChargeVO chargeAccount = findChargeAccount(reqVO.getMcustNo(), reqVO.getAcntSeq());
 
         long now = nowMillis();
+        String dbStartDtm = dao.selectDbNow();
+
+        // QR 값은 인증 요청번호(authId)와 상관없이 만들 수 있어서 먼저 만들어 Redis 에 같이 저장한다.
+        // 화면은 이 값을 푸시 응답이 아니라 상태 조회(chargeAuthStatus) 응답으로 받는다. (새로고침해도, 다시 보내기로 authId 가 바뀌어도 같은 방식)
+        String qrValue = buildQrValue(chargeAccount, reqVO.getChrgAmt(), now, dbStartDtm);
 
         Map<String, Object> map = new HashMap<>();
         map.put("mcustNo", reqVO.getMcustNo());
         map.put("chrgAmt", reqVO.getChrgAmt());
         map.put("acntSeq", reqVO.getAcntSeq());
-        map.put("dbStartDtm", dao.selectDbNow());
+        map.put("dbStartDtm", dbStartDtm);
+        map.put("qrValue", qrValue);
         map.put("createdAtMillis", now);
         map.put("status", STATUS_PENDING);
 
@@ -144,7 +158,7 @@ public class PEBChargeAuthServiceImpl implements PEBChargeAuthService {
         resVO.setRemainSec(VALID_SEC);
         resVO.setPushYn(pushYn);
         resVO.setPushMessage(pushMessage);
-        resVO.setQrValue(deepLink);
+        resVO.setQrValue(qrValue);
         return resVO;
     }
 
@@ -293,6 +307,8 @@ public class PEBChargeAuthServiceImpl implements PEBChargeAuthService {
         } else {
             long remainMillis = longOf(map, "createdAtMillis") + VALID_SEC * 1000L - now;
             resVO.setStatus(STATUS_PENDING);
+            // QR 은 인증 대기 중에만 필요해서 이때만 내려준다. (승인/만료 응답에는 빠진다. 값이 없으면 BaseVo 가 응답에서 뺀다)
+            resVO.setQrValue((String) map.get("qrValue"));
             // 올림해서 "0초 남았는데 아직 PENDING"인 모순을 피한다.
             resVO.setRemainSec((int) ((remainMillis + 999L) / 1000L));
         }
@@ -412,6 +428,35 @@ public class PEBChargeAuthServiceImpl implements PEBChargeAuthService {
             throw new IllegalStateException("등록된 충전계좌가 없습니다. acntSeq: " + acntSeq);
         }
         return accounts.get(0);
+    }
+
+    /**
+     * QR(바코드)로 만들 값: {@code hpoint://chrgAuthPtnr?msg=표시할메세지&vlidEndDtm=만료시각}
+     * <ul>
+     *   <li>msg: 앱이 인증 화면에 보여줄 문구. 한글/줄바꿈/공백이 들어가서 퍼센트 인코딩(UTF-8)한다.</li>
+     *   <li>vlidEndDtm: 인증 만료 시각 = 인증 시작 DB 시각 + 유효시간({@link #VALID_SEC}초). 형식 yyyyMMddHHmmss (OTC 와 같음)</li>
+     * </ul>
+     * 푸시 딥링크와는 따로 만든다. (푸시는 {@link #DEEP_LINK_PREFIX} + authId)
+     */
+    private String buildQrValue(PEAAutoChargeVO chargeAccount, int chargeAmount, long now, String dbStartDtm) throws UnsupportedEncodingException {
+        String vlidEndDtm = LocalDateTime.parse(dbStartDtm, DTM_FORMAT).plusSeconds(VALID_SEC).format(DTM_FORMAT);
+
+        // URLEncoder 는 공백을 '+' 로 바꾸는데, '+' 를 공백으로 읽지 않는 쪽도 있어서 %20 으로 통일한다.
+        String encodedMsg = URLEncoder.encode(buildQrMessage(chargeAccount, chargeAmount, now), "UTF-8").replace("+", "%20");
+
+        return QR_VALUE_PREFIX + "?msg=" + encodedMsg + "&vlidEndDtm=" + vlidEndDtm;
+    }
+
+    // QR 안내 문구: "{YYYY.MM.dd} 등록하신\n{은행명(계좌끝3자리)} 계좌에서 {충전금액}원을 충전합니다."
+    private String buildQrMessage(PEAAutoChargeVO chargeAccount, int chargeAmount, long now) {
+        String bankName = isBlank(chargeAccount.getBankAcntNm()) ? "" : chargeAccount.getBankAcntNm().trim();
+        String acntNo = chargeAccount.getAcntNo();
+        String acntNoLast3 = acntNo == null || acntNo.length() < 3 ? "" : acntNo.substring(acntNo.length() - 3);
+        String accountLabel = acntNoLast3.isEmpty() ? bankName : bankName + "(" + acntNoLast3 + ")";
+        // 임시 확인 TODO 설계는 "계좌를 등록한 날짜"인데 등록일시(REG_DTM)를 내려받지 않고 오늘 날짜를 쓴다. (푸시 문구와 같은 처리)
+        String registeredDate = PUSH_DATE_FORMAT.format(Instant.ofEpochMilli(now).atZone(ZoneId.systemDefault()));
+
+        return String.format(Locale.KOREA, "%s 등록하신\n%s 계좌에서 %,d원을 충전합니다.", registeredDate, accountLabel, chargeAmount);
     }
 
     // 설계도의 앱 푸시 문구: "충전을 위한 인증 요청이 도착했어요. {YYYY.MM.DD}에 등록하신 {우리 ****7392} 계좌에서 {N}원을 충전합니다."

@@ -47,7 +47,7 @@
           , m.CUST_KEY      AS custKey
           , m.BILL_KEY      AS billKey
           , m.BANK_GBCD     AS bankGbcd
-          , m.BANK_ACNT_NM  AS bankAcntNm
+          , NVL(ccm.CD_NM, m.BANK_ACNT_NM) AS bankAcntNm   <!-- 은행명은 코드명(CM_CD_MST BANK_GBCD, 예: 우리은행). 코드를 못 찾으면 저장된 이름 -->
           , m.ACNT_NO       AS acntNo
           , m.LVL_PRTY      AS lvlPrty
           , m.RGST_ID       AS rgstId
@@ -56,6 +56,10 @@
           , m.CHGP_ID       AS chgpId
           , m.CHGP_IP       AS chgpIp
           , m.CHG_DTM       AS chgDtm
+            <!-- 은행 로고: CM_CD_MST(CSF_CD='BANK_GBCD', CD=계좌의 BANK_GBCD). CD_MST_1_RMRK=로고 파일명(imgNm), CD_MST_2_RMRK=로고 이미지 경로(imgPath, /upload/images_...).
+                 프론트는 imgNm/imgPath 이름으로 받아 렌더링한다. 코드를 못 찾으면 둘 다 NULL -->
+          , ccm.CD_MST_1_RMRK AS imgNm
+          , ccm.CD_MST_2_RMRK AS imgPath
             <!-- 자동충전 사용계좌 여부: 이 계좌가 자동충전(AUTO_CHRG_YN='Y')에 1/2순위로 걸려 있으면 Y -->
           , CASE WHEN EXISTS (
                      SELECT 1
@@ -77,6 +81,9 @@
         LEFT JOIN
             AP_CUST_AUTO_CHRG_REQ_DTL d
             ON d.MCUST_NO = m.MCUST_NO
+        LEFT JOIN
+            CM_CD_MST ccm
+            ON ccm.CSF_CD = 'BANK_GBCD' AND ccm.CD = m.BANK_GBCD
         <where>
             AND (m.DEL_YN IS NULL OR m.DEL_YN != 'Y')
             <if test="mcustNo != null and mcustNo != ''">
@@ -315,6 +322,7 @@
           , d.PTY1_ACNT_SEQ AS pty1AcntSeq
           , a1.BANK_GBCD    AS pty1BankGbcd
           , a1.BANK_ACNT_NM AS pty1BankAcntNm
+          , b1.CD_NM        AS pty1BankCdNm   <!-- 은행 코드명(CM_CD_MST, CSF_CD='BANK_GBCD'). 예: 우리은행 -->
           , a1.ACNT_NO      AS pty1AcntNo
           , d.PTY2_ACNT_SEQ AS pty2AcntSeq
           , a2.BANK_GBCD    AS pty2BankGbcd
@@ -333,6 +341,9 @@
         LEFT JOIN
             AP_CUST_CHRG_ACNT_MNG a2
             ON a2.MCUST_NO = d.MCUST_NO AND a2.ACNT_SEQ = d.PTY2_ACNT_SEQ
+        LEFT JOIN
+            CM_CD_MST b1
+            ON b1.CD = a1.BANK_GBCD AND b1.CSF_CD = 'BANK_GBCD'
         WHERE
             d.MCUST_NO = #{mcustNo}
     </select>

@@ -19,6 +19,7 @@ public class PEAAutoChrgReqDtlVO extends BaseVo {
     private Integer pty1AcntSeq;    // 1순위계좌순번
     private String pty1BankGbcd;    // 1순위계좌 은행구분코드
     private String pty1BankAcntNm;  // 1순위계좌 은행계좌이름
+    private String pty1BankCdNm;    // 1순위계좌 은행 코드명(CM_CD_MST CD_NM, 예: 우리은행). 코드가 없으면 null
     private String pty1AcntNo;      // 1순위계좌 계좌번호
 
     private Integer pty2AcntSeq;    // 2순위계좌순번
