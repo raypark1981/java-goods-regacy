@@ -1,5 +1,6 @@
 package hmmbl.pe.peb.web;
 
+import hmmbl.pe.util.PELoginCustUtil;
 import hmfrnt.web.BaseController;
 import hmfrnt.web.ResultData;
 import hmmbl.pe.peb.service.PEBChargeAuthService;
@@ -50,6 +51,8 @@ public class PEBChargeAuthController extends BaseController {
     @RequestMapping(value = "/chargeAuthPush.nhd", method = RequestMethod.POST)
     @ResponseBody
     public ResultData<PEBChargeAuthResVO.Push> requestAuthPush(@RequestBody PEBChargeAuthReq.AuthPush reqVO) {
+        // 회원번호는 요청이 아니라 로그인 정보(세션)에서 받는다. 요청 본문의 mcustNo 는 덮어쓴다.
+        reqVO.setMcustNo(PELoginCustUtil.getMcustNo());
         try {
             return ResultData.success(pebChargeAuthService.requestAuthPush(reqVO));
         } catch (Exception e) {
@@ -103,7 +106,8 @@ public class PEBChargeAuthController extends BaseController {
     @ResponseBody
     public ResultData<PEBChargeAuthResVO.ChargeResult> getChargeResult(@RequestBody PEBChargeAuthReq.ChargeResult reqVO) {
         try {
-            return ResultData.success(pebChargeAuthService.getChargeResult(reqVO.getMcustNo(), reqVO.getAprvlLedgNo()));
+            // 회원번호는 로그인 정보(세션)에서 받는다. 요청 본문의 mcustNo 는 쓰지 않는다. (남의 승인원장번호 조회 방지는 서비스에서 회원번호로 한정)
+            return ResultData.success(pebChargeAuthService.getChargeResult(PELoginCustUtil.getMcustNo(), reqVO.getAprvlLedgNo()));
         } catch (Exception e) {
             logger.error("충전 결과 조회 실패 - aprvlLedgNo: {}", reqVO.getAprvlLedgNo(), e);
             return ResultData.fail(e.getMessage());

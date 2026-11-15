@@ -16,7 +16,7 @@ public class PEBChargeAuthReq {
         public static class AuthPush extends BaseVo {
         private static final long serialVersionUID = 1L;
 
-        @Schema(description = "통합회원번호", example = "TEST0001")
+        @Schema(description = "통합회원번호. 보내지 않아도 된다 - 서버가 로그인 정보(세션)에서 받는다(PELoginCustUtil)", example = "TEST0001")
         private String mcustNo;
 
         @Schema(description = "충전 금액(원)", example = "100000")
@@ -43,7 +43,7 @@ public class PEBChargeAuthReq {
     public static class ChargeResult extends BaseVo {
         private static final long serialVersionUID = 1L;
 
-        @Schema(description = "통합회원번호", example = "TEST0001")
+        @Schema(description = "통합회원번호. 보내지 않아도 된다 - 서버가 로그인 정보(세션)에서 받는다(PELoginCustUtil)", example = "TEST0001")
         private String mcustNo;
 
         @Schema(description = "승인원장번호 (충전 실행 응답으로 받은 값)", example = "202611111746172571")

@@ -119,7 +119,7 @@ public class PEAAutoChargeReq {
     public static class AutoChrgInquiry extends BaseVo {
         private static final long serialVersionUID = 1L;
 
-        @Schema(example = "TEST0001")
+        @Schema(description = "통합고객번호. 보내지 않아도 된다 - 서버가 로그인 정보(세션)에서 받는다(PELoginCustUtil)", example = "TEST0001")
         private String mcustNo; // 통합고객번호
     }
 

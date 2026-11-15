@@ -1,5 +1,6 @@
 package hmmbl.pe.peb.web;
 
+import hmmbl.pe.util.PELoginCustUtil;
 import hmfrnt.web.BaseController;
 import hmfrnt.web.ResultData;
 import hmmbl.pe.peb.service.PEBChargeInitService;
@@ -42,10 +43,12 @@ public class PEBChargeInitController extends BaseController {
     @RequestMapping(value = "/chargeInit.nhd", method = RequestMethod.POST)
     @ResponseBody
     public ResultData<PEBChargeInitResVO.Init> getChargeInit(@RequestBody PEBChargeInitReq.Init reqVO) {
+        // 회원번호는 요청이 아니라 로그인 정보(세션)에서 받는다. 요청 본문의 mcustNo 는 무시한다.
+        String mcustNo = PELoginCustUtil.getMcustNo();
         try {
-            return ResultData.success(pebChargeInitService.getChargeInit(reqVO.getMcustNo()));
+            return ResultData.success(pebChargeInitService.getChargeInit(mcustNo));
         } catch (Exception e) {
-            logger.error("충전 화면 초기 설정값 조회 실패 - mcustNo: {}", reqVO.getMcustNo(), e);
+            logger.error("충전 화면 초기 설정값 조회 실패 - mcustNo: {}", mcustNo, e);
             return ResultData.fail(e.getMessage());
         }
     }

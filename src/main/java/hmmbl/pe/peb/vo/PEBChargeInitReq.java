@@ -16,7 +16,7 @@ public class PEBChargeInitReq {
     public static class Init extends BaseVo {
         private static final long serialVersionUID = 1L;
 
-        @Schema(description = "통합회원번호 (더미라 값은 쓰지 않는다. 실제 구현에서는 세션/토큰에서 꺼내는 것을 권장)", example = "TEST0001")
+        @Schema(description = "통합회원번호. 보내지 않아도 된다 - 서버가 로그인 정보(세션)에서 받고(PELoginCustUtil) 요청 값은 무시한다", example = "TEST0001")
         private String mcustNo;
     }
 }

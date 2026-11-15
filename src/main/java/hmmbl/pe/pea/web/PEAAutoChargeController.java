@@ -1,5 +1,6 @@
 package hmmbl.pe.pea.web;
 
+import hmmbl.pe.util.PELoginCustUtil;
 import hmmbl.pe.pea.service.PEAAutoChargeService;
 import hmmbl.pe.pea.vo.PEAAutoChargeReq;
 import hmmbl.pe.pea.vo.PEAAutoChargeResVO;
@@ -68,6 +69,8 @@ public class PEAAutoChargeController extends BaseController {
     @ResponseBody
     @CrossOrigin(origins = "http://localhost:3000")
     public ResultData<PEAAutoChargeResVO> billingAuthComplete(@RequestBody PEAAutoChargeReq.BillingAuthIssue reqVO, HttpServletRequest request) {
+        // 회원번호는 요청이 아니라 로그인 정보(세션)에서 받는다. 요청 본문의 mcustNo 는 덮어쓴다.
+        reqVO.setMcustNo(PELoginCustUtil.getMcustNo());
         try {
             PEAAutoChargeResVO resVO = peaAutoChargeService.issueBillingKey(reqVO, request);
             logger.info("빌링키 발급 성공(프론트 직접 호출) - mcustNo: {}", resVO.getMcustNo());
@@ -157,6 +160,8 @@ public class PEAAutoChargeController extends BaseController {
     @RequestMapping(value = "/autoChargeInquiry.nhd", method = RequestMethod.POST)
     @ResponseBody
     public ResultData<PEAAutoChrgReqDtlVO> getAutoChrgSetting(@RequestBody PEAAutoChargeReq.AutoChrgInquiry reqVO) {
+        // 회원번호는 요청이 아니라 로그인 정보(세션)에서 받는다. 요청 본문의 mcustNo 는 덮어쓴다.
+        reqVO.setMcustNo(PELoginCustUtil.getMcustNo());
         try {
             return ResultData.success(peaAutoChargeService.getAutoChrgSetting(reqVO));
         } catch (Exception e) {
@@ -319,8 +324,8 @@ public class PEAAutoChargeController extends BaseController {
                     + "?status=fail&message=" + encodeQueryValue("인증 실패: " + message));
         }
 
-        // TODO 나중에 세션정보(로그인 회원번호)에서 받아야 함. 현재는 테스트용 고정값.
-        String mcustNo = "TEST0001";
+        // 회원번호는 로그인 정보(세션)에서 받는다. (테스트 서버는 PELoginCustUtil 의 고정값)
+        String mcustNo = PELoginCustUtil.getMcustNo();
 
         PEAAutoChargeReq.BillingAuthIssue reqVO = new PEAAutoChargeReq.BillingAuthIssue();
         reqVO.setAuthKey(authKey);
