@@ -60,6 +60,12 @@ public class PEAAutoChargeReq {
         @JsonIgnore
         private String orderId;       // 토스 주문ID. POS 는 POS_+결제KEY 로 고정(재호출 이중결제 방지), 그 외엔 서버가 자동 생성
 
+        // [테스트 전용] 토스가 이 에러 코드로 결제를 실패시키게 한다. 예) REJECT_ACCOUNT_PAYMENT(잔액부족), REJECT_CARD_PAYMENT(한도초과/잔액부족)
+        // 값이 있으면 토스 빌링 결제 요청에 TossPayments-Test-Code 헤더로 실어 보낸다. (서비스에서 테스트 키일 때만 적용, 실제 키에서는 무시)
+        // Swagger 에는 숨기지만(@Schema hidden) body 로는 받는다. 그래서 @JsonIgnore 는 쓰지 않는다. (@JsonIgnore 면 body 에 넣어도 무시된다)
+        @Schema(hidden = true)
+        private String tossTestCode;
+
         // 금액 산정 방식. 기본은 EXACT(요청금액 그대로, 1,000원 단위 검증). POS 경로(selectAutoChrgTargetInfo)만 ROUND_UP_10K 로 바꾼다.
         // 클라이언트가 JSON 으로 올림 방식을 고르지 못하게 @JsonIgnore.
         @JsonIgnore

@@ -58,6 +58,11 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
     private static final String PAYMENT_PATH         = "/v1/payments/";
 
     private static final String TOSS_SECRET_KEY_ENV = "TOSS_SECRET_KEY";
+
+    // [테스트 전용] 요청 body 의 tossTestCode(예: REJECT_ACCOUNT_PAYMENT=잔액부족)가 있으면, 토스 빌링 결제 요청에 이 헤더로 실어 보내 토스가 그 에러로 실패 응답하게 한다.
+    // 토스는 이 헤더를 테스트 키(test_sk_…)일 때만 인정하고 실제 키에서는 무시한다. 그래도 실수로 운영에서 동작하지 않도록 코드에서도 테스트 키일 때만 붙인다.
+    private static final String TOSS_TEST_CODE_HEADER = "TossPayments-Test-Code";
+
     private static final String POS_ORDER_ID_PREFIX = "POS_"; // autoChargePos 의 토스 orderId = POS_ + 결제KEY
 
     // 난수 결제KEY 테이블(AP_AUTO_CHRG_REQN_HIS) 응답코드. 성공은 0000, 실패는 던진 예외의 코드(AutoChargeException.errCd)를 그대로 쓴다.
@@ -594,6 +599,20 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
     /** 토스 시크릿키(환경변수). 테스트에서 바꿔 끼울 수 있게 package-private. */
     String getTossSecretKey() {
         return System.getenv(TOSS_SECRET_KEY_ENV);
+    }
+
+    /**
+     * [테스트 전용] 빌링 결제에 붙일 TossPayments-Test-Code 값. 붙이지 않을 때는 null.
+     * 요청 body 의 tossTestCode 가 있고 시크릿키가 테스트 키(test_sk_…)일 때만 그 값을 돌려준다.
+     */
+    String resolveTossTestCode(String secretKey, String requestedTestCode) {
+        if (!hasText(requestedTestCode)) {
+            return null;
+        }
+        if (secretKey == null || !secretKey.startsWith("test_")) {
+            return null;
+        }
+        return requestedTestCode.trim();
     }
 
     /**
@@ -1487,10 +1506,18 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         requestBody.put("customerName", reqVO.getCustomerName());
 
         String encodedBillKey = URLEncoder.encode(billKey, StandardCharsets.UTF_8);
-        JSONObject responseBody = postJson(
-                tossApiHost + BILLING_PAYMENT_PATH + encodedBillKey,
-                secretKey,
-                requestBody);
+        String billingPaymentUrl = tossApiHost + BILLING_PAYMENT_PATH + encodedBillKey;
+
+        // [테스트 전용] 요청 body 에 tossTestCode 가 있으면 토스가 그 에러로 실패 응답하게 하는 헤더를 붙여서 보낸다. 없으면 평소와 똑같이 보낸다.
+        String tossTestCode = resolveTossTestCode(secretKey, reqVO.getTossTestCode());
+        JSONObject responseBody;
+        if (tossTestCode == null) {
+            responseBody = postJson(billingPaymentUrl, secretKey, requestBody);
+        } else {
+            logger.warn("[테스트] 토스 빌링 결제에 {} 헤더를 붙여 실패를 재현합니다 - mcustNo: {}, code: {}",
+                    TOSS_TEST_CODE_HEADER, reqVO.getMcustNo(), tossTestCode);
+            responseBody = postJson(billingPaymentUrl, secretKey, requestBody, tossTestCode);
+        }
 
         int statusCode = (Integer) responseBody.get("statusCode");
         if (statusCode != 200) {
@@ -1520,15 +1547,28 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
      * 단위 테스트(같은 패키지)에서 직접 호출할 수 있도록 package-private으로 둔다.
      */
     JSONObject postJson(String urlStr, String secretKey, JSONObject requestBody) throws Exception {
+        return postJson(urlStr, secretKey, requestBody, null);
+    }
+
+    /**
+     * 위 postJson 과 같고, tossTestCode 가 있으면 TossPayments-Test-Code 헤더를 더 붙인다. (테스트 전용. null 이면 붙이지 않는다)
+     * 단위 테스트가 3개짜리 postJson 을 가짜로 바꿔 끼우기 때문에, 평소 호출은 계속 3개짜리를 부르고 헤더가 필요할 때만 이 메서드를 부른다.
+     */
+    JSONObject postJson(String urlStr, String secretKey, JSONObject requestBody, String tossTestCode) throws Exception {
         String auth = Base64.getEncoder().encodeToString((secretKey + ":").getBytes(StandardCharsets.UTF_8));
 
-        HttpRequest request = HttpRequest.newBuilder()
+        HttpRequest.Builder requestBuilder = HttpRequest.newBuilder()
                 .uri(URI.create(urlStr))
                 .timeout(Duration.ofSeconds(15))
                 .header("Authorization", "Basic " + auth)
                 .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(requestBody.toJSONString(), StandardCharsets.UTF_8))
-                .build();
+                .POST(HttpRequest.BodyPublishers.ofString(requestBody.toJSONString(), StandardCharsets.UTF_8));
+
+        if (hasText(tossTestCode)) {
+            requestBuilder.header(TOSS_TEST_CODE_HEADER, tossTestCode);
+        }
+
+        HttpRequest request = requestBuilder.build();
 
         HttpResponse<String> response;
         try {
