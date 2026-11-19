@@ -1,7 +1,9 @@
 package hmmbl.pe.pea.service.impl;
 
+import hmmbl.pe.pea.TossChargeFailReason;
 import hmmbl.pe.pea.PayMethod;
 import hmmbl.pe.pea.exception.AutoChargeException;
+import hmmbl.pe.pea.service.PEAAutoChargeAlimtalkSender;
 import hmmbl.pe.pea.service.PEAAutoChargeService;
 import hmmbl.pe.pea.service.dao.PEAAutoChargeDAO;
 import hmmbl.pe.pea.service.dao.PEAOtcDAO;
@@ -24,6 +26,7 @@ import org.json.simple.JSONArray;
 import org.json.simple.parser.JSONParser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import javax.servlet.http.HttpServletRequest;
@@ -63,11 +66,17 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
     // 토스는 이 헤더를 테스트 키(test_sk_…)일 때만 인정하고 실제 키에서는 무시한다. 그래도 실수로 운영에서 동작하지 않도록 코드에서도 테스트 키일 때만 붙인다.
     private static final String TOSS_TEST_CODE_HEADER = "TossPayments-Test-Code";
 
+    // 빌링키 삭제(DELETE /v1/billing/{billingKey})를 이미 삭제된 키로 다시 호출했을 때 토스가 주는 에러 code (HTTP 400, message: 이미 삭제된 빌링키입니다.)
+    private static final String TOSS_CODE_ALREADY_REMOVED_BILLING_KEY = "ALREADY_REMOVED_BILLING_KEY";
+
     private static final String POS_ORDER_ID_PREFIX = "POS_"; // autoChargePos 의 토스 orderId = POS_ + 결제KEY
 
     // 난수 결제KEY 테이블(AP_AUTO_CHRG_REQN_HIS) 응답코드. 성공은 0000, 실패는 던진 예외의 코드(AutoChargeException.errCd)를 그대로 쓴다.
     private static final String RESP_CD_SUCCESS = "0000";
     private static final String RESP_CD_FAIL_DEFAULT = "9999"; // 코드가 없는 예외(검증 실패 등)일 때
+
+    // 토스 서버와 통신 자체가 실패(연결/응답 시간 초과 등)했을 때 postJson/deleteJson 이 던지는 AutoChargeException.errCd
+    private static final String CONN_ERROR_CD = "CONN_ERROR";
 
     // 토스 빌링키 발급 이력(성공/실패)에 남기는 값
     private static final String BILLING_KEY_ISSUE_SUCCESS_MSG = "빌링키 발급 성공"; // 성공 시 RESP_MSG
@@ -112,6 +121,11 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
     private final PEAAutoChargeDAO peaAutoChargeDAO;
     // 토스 결제 요청용 고객명/이메일 조회(selectCustInfo)를 PEAOtc 쪽과 공용으로 쓰기 위해 의존.
     private final PEAOtcDAO peaOtcDAO;
+
+    // 자동충전 실패 알림톡 발송. 기존 단위테스트가 생성자(dao, otcDao)로 서비스를 만들고 있어 생성자 주입이 아니라 필드 주입으로 둔다.
+    // 테스트에서는 null 이면 알림톡을 보내지 않는다.
+    @Autowired
+    PEAAutoChargeAlimtalkSender alimtalkSender;
 
     /** 빌링키 발급 및 저장. */
     @Override
@@ -1311,8 +1325,8 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
      *  - 빌링키가 없는 계좌(이미 지워졌거나 비어 있음)는 토스를 호출하지 않고 넘어간다.
      *  - 토스 삭제가 실패하면(2xx 가 아니거나 통신 오류) 예외를 던져 이후 DB 처리(논리삭제/BILL_KEY NULL)를 하지 않는다.
      *    그러면 BILL_KEY 가 DB 에 남아 있어 같은 삭제를 다시 시도할 수 있다.
-     * TODO 이미 토스에서 지워진 빌링키(DB 만 못 지운 상태에서 재시도)를 토스가 어떤 에러코드로 돌려주는지 확인해서,
-     *      그 코드는 성공처럼 넘어가도록 처리할 것. (지금은 그 경우에도 실패로 끝나 계좌를 삭제할 수 없다)
+     *  - 토스에서 이미 삭제된 빌링키(code: ALREADY_REMOVED_BILLING_KEY, HTTP 400)는 성공처럼 넘어간다. 그래야 토스만 지워지고 DB 가 남은 계좌도
+     *    다시 삭제해서 DB 를 정리할 수 있다. (이력에는 토스가 준 code/message 를 실패 이력 자리에 남긴다)
      */
     private void deleteTossBillingKey(PEAAutoChargeVO account) throws Exception {
         String billKey = account.getBillKey();
@@ -1348,6 +1362,18 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         // (요청 주소가 틀렸거나, 중간 게이트웨이/프록시가 막은 경우) → 아래 로그의 url/응답 전체로 확인한다.
         String errCode = (String) tossRes.get("code");
         String errMessage = (String) tossRes.get("message");
+
+        // 토스에서는 이미 삭제된 빌링키 (이전에 토스만 지워지고 DB 정리가 안 된 상태에서 다시 삭제한 경우). 이 code 만 성공으로 보고 넘어간다.
+        // 예외를 던지지 않으니 호출한 쪽(deleteChrgAcnt)이 이어서 DB 논리삭제(DEL_YN='Y', BILL_KEY=NULL)를 하고 성공으로 응답한다.
+        // 응답 예: {"code":"ALREADY_REMOVED_BILLING_KEY","message":"이미 삭제된 빌링키입니다.","statusCode":400}
+        // 400 이라고 모두 성공으로 보면 안 된다 - 반드시 이 code 일 때만. 이력에는 토스가 준 code/message 를 그대로 남겨 추적한다.
+        if (TOSS_CODE_ALREADY_REMOVED_BILLING_KEY.equals(errCode)) {
+            logger.warn("토스에서 이미 삭제된 빌링키 - DB 만 정리하고 성공 처리 - mcustNo: {}, acntSeq: {}, status: {}, message: {}",
+                    account.getMcustNo(), account.getAcntSeq(), statusCode, errMessage);
+            saveTossBillingKeyDeleteFailHis(account, statusCode, errCode, errMessage);
+            return;
+        }
+
         logger.error("토스 빌링키 삭제 실패 - mcustNo: {}, acntSeq: {}, status: {}, code: {}, message: {}, url: {}, response: {}",
                 account.getMcustNo(), account.getAcntSeq(), statusCode, errCode, errMessage,
                 tossApiHost + BILLING_PAYMENT_PATH + maskKey(encodedBillKey), tossRes);
@@ -1511,12 +1537,23 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         // [테스트 전용] 요청 body 에 tossTestCode 가 있으면 토스가 그 에러로 실패 응답하게 하는 헤더를 붙여서 보낸다. 없으면 평소와 똑같이 보낸다.
         String tossTestCode = resolveTossTestCode(secretKey, reqVO.getTossTestCode());
         JSONObject responseBody;
-        if (tossTestCode == null) {
-            responseBody = postJson(billingPaymentUrl, secretKey, requestBody);
-        } else {
-            logger.warn("[테스트] 토스 빌링 결제에 {} 헤더를 붙여 실패를 재현합니다 - mcustNo: {}, code: {}",
-                    TOSS_TEST_CODE_HEADER, reqVO.getMcustNo(), tossTestCode);
-            responseBody = postJson(billingPaymentUrl, secretKey, requestBody, tossTestCode);
+        try {
+            if (tossTestCode == null) {
+                responseBody = postJson(billingPaymentUrl, secretKey, requestBody);
+            } else {
+                logger.warn("[테스트] 토스 빌링 결제에 {} 헤더를 붙여 실패를 재현합니다 - mcustNo: {}, code: {}",
+                        TOSS_TEST_CODE_HEADER, reqVO.getMcustNo(), tossTestCode);
+                responseBody = postJson(billingPaymentUrl, secretKey, requestBody, tossTestCode);
+            }
+        } catch (AutoChargeException e) {
+            // 토스 응답을 못 받은 통신 예외(연결/응답 시간 초과 등, postJson 이 CONN_ERROR 로 던진다) = 결제 승인 타임아웃.
+            // 응답만 못 받았을 뿐 토스에서는 결제가 됐을 수 있다 - 이 경우의 결과 확인은 별도로 필요하다.
+            if (CONN_ERROR_CD.equals(e.getErrCd())) {
+                logger.error("토스 빌링 결제 승인 타임아웃 - orderId: {}, mcustNo: {}", orderId, reqVO.getMcustNo());
+                notifyAutoChargeFailByReason(reqVO.getMcustNo(), chargeAmt, TossChargeFailReason.PAYMENT_TIMEOUT);
+                throw new AutoChargeException(CONN_ERROR_CD, TossChargeFailReason.PAYMENT_TIMEOUT.getLabel(), e);
+            }
+            throw e;
         }
 
         int statusCode = (Integer) responseBody.get("statusCode");
@@ -1524,7 +1561,9 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
             // 토스 실패 응답은 {"code": "...", "message": "..."} 형태. 어떤 사유로 실패했는지 코드/메시지를 남긴다.
             logger.error("토스 빌링 결제 실패 - orderId: {}, status: {}, code: {}, message: {}",
                     orderId, statusCode, responseBody.get("code"), responseBody.get("message"));
-            throw new IllegalStateException("토스 빌링 결제에 실패했습니다.");
+            String tossCode = (String) responseBody.get("code");
+            notifyAutoChargeFail(reqVO.getMcustNo(), chargeAmt, tossCode);
+            throw new IllegalStateException(buildTossFailMessage(tossCode, statusCode));
         }
 
 
@@ -1532,6 +1571,43 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
 
         logger.info("토스 빌링 결제 완료 - orderId: {}", orderId);
         return responseBody;
+    }
+
+    /**
+     * 토스 결제 실패 예외 메시지. 토스 code 가 실패 사유(TossChargeFailReason)와 매칭되면 그 사유 문구(예: 연동 계좌 잔액 부족),
+     * 매칭되지 않으면(기본값 TOSS_ERROR_DEFAULT) "토스 결제 오류 : {code}". code 가 없으면(토스가 JSON 에 code 를 안 준 경우) HTTP 상태로 대신한다.
+     * 이 메시지는 실패 이력(ERR_MSG_CNTN)과 난수 결제KEY 테이블 응답메시지(RESP_MSG)에도 그대로 남는다.
+     * package-private: 단위테스트에서 직접 호출해 검증한다.
+     */
+    String buildTossFailMessage(String tossCode, int statusCode) {
+        TossChargeFailReason reason = TossChargeFailReason.fromTossCode(tossCode);
+        String detail = hasText(tossCode) ? tossCode.trim() : "HTTP " + statusCode;
+        return reason.toMessage(detail);
+    }
+
+    /**
+     * 토스 결제 실패 code 가 안내할 수 있는 실패 사유(TossChargeFailReason)와 매칭되면 고객에게 실패 알림톡을 보낸다.
+     * 매칭되지 않는 code 는 보내지 않는다. 알림톡 발송이 실패해도 원래 실패 처리(이력 저장, 예외)를 가리면 안 되므로 로그만 남긴다.
+     * package-private: 단위테스트에서 직접 호출해 검증한다.
+     */
+    void notifyAutoChargeFail(String mcustNo, int chargeAmt, String tossCode) {
+        notifyAutoChargeFailByReason(mcustNo, chargeAmt, TossChargeFailReason.fromTossCode(tossCode));
+    }
+
+    /** 실패 사유가 이미 정해진 경우(예: 결제 승인 타임아웃). reason 이 null 이거나 알림톡 대상이 아니면(기본값 TOSS_ERROR_DEFAULT) 보내지 않는다. */
+    void notifyAutoChargeFailByReason(String mcustNo, int chargeAmt, TossChargeFailReason reason) {
+        if (reason == null || !reason.isNotifiable()) {
+            return;
+        }
+        if (alimtalkSender == null) {
+            logger.warn("알림톡 발송기가 없어 자동충전 실패 알림톡을 보내지 않습니다 - mcustNo: {}, reason: {}", mcustNo, reason);
+            return;
+        }
+        try {
+            alimtalkSender.sendAutoChargeFail(mcustNo, reason, chargeAmt);
+        } catch (Exception e) {
+            logger.error("자동충전 실패 알림톡 발송 실패 - mcustNo: {}, reason: {}", mcustNo, reason, e);
+        }
     }
 
     private String makeOrderId(PEAAutoChargeReq.Charge reqVO) {
