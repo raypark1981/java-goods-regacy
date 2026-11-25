@@ -126,6 +126,31 @@ public class PEADeleteChrgAcntTest {
     }
 
     @Test
+    void 토스에서_이미_삭제된_빌링키면_삭제_성공으로_처리하고_DB를_논리삭제한다() throws Exception {
+        PEAAutoChargeServiceImpl svc = service(account("BILLKEY-1", "N", "N"),
+                res(400, "ALREADY_REMOVED_BILLING_KEY", "이미 삭제된 빌링키입니다."), null);
+
+        svc.deleteChrgAcnt(deleteReq());   // 예외 없이 끝난다
+
+        assertEquals(List.of("toss-delete", "db-delete"), order);   // 토스 삭제 다음에 DB 정리까지 진행
+        assertEquals(1, successHis.size());                         // 삭제된 것으로 보고 성공 이력
+        assertEquals(400, successHis.get(0).get("statusCode"));
+        assertEquals(0, failHis.size());
+    }
+
+    @Test
+    void 이미_삭제됨_code_가_아닌_400은_계속_실패로_본다() {
+        PEAAutoChargeServiceImpl svc = service(account("BILLKEY-1", "N", "N"),
+                res(400, "INVALID_REQUEST", "잘못된 요청입니다."), null);
+
+        assertThrows(IllegalStateException.class, () -> svc.deleteChrgAcnt(deleteReq()));
+
+        assertEquals(List.of("toss-delete"), order);   // DB 는 건드리지 않는다
+        assertEquals(1, failHis.size());
+        assertEquals(0, successHis.size());
+    }
+
+    @Test
     void 토스_삭제가_실패하면_code_message_statusCode를_실패이력에_남기고_DB는_건드리지_않는다() {
         PEAAutoChargeServiceImpl svc = service(account("BILLKEY-1", "N", "N"),
                 res(404, "NOT_FOUND_BILLING_KEY", "존재하지 않는 빌링키입니다."), null);

@@ -1326,7 +1326,7 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
      *  - 토스 삭제가 실패하면(2xx 가 아니거나 통신 오류) 예외를 던져 이후 DB 처리(논리삭제/BILL_KEY NULL)를 하지 않는다.
      *    그러면 BILL_KEY 가 DB 에 남아 있어 같은 삭제를 다시 시도할 수 있다.
      *  - 토스에서 이미 삭제된 빌링키(code: ALREADY_REMOVED_BILLING_KEY, HTTP 400)는 성공처럼 넘어간다. 그래야 토스만 지워지고 DB 가 남은 계좌도
-     *    다시 삭제해서 DB 를 정리할 수 있다. (이력에는 토스가 준 code/message 를 실패 이력 자리에 남긴다)
+     *    다시 삭제해서 DB 를 정리할 수 있다. (삭제된 것으로 보고 성공 이력을 남긴다 - statusCode 는 토스가 준 400)
      */
     private void deleteTossBillingKey(PEAAutoChargeVO account) throws Exception {
         String billKey = account.getBillKey();
@@ -1366,11 +1366,11 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         // 토스에서는 이미 삭제된 빌링키 (이전에 토스만 지워지고 DB 정리가 안 된 상태에서 다시 삭제한 경우). 이 code 만 성공으로 보고 넘어간다.
         // 예외를 던지지 않으니 호출한 쪽(deleteChrgAcnt)이 이어서 DB 논리삭제(DEL_YN='Y', BILL_KEY=NULL)를 하고 성공으로 응답한다.
         // 응답 예: {"code":"ALREADY_REMOVED_BILLING_KEY","message":"이미 삭제된 빌링키입니다.","statusCode":400}
-        // 400 이라고 모두 성공으로 보면 안 된다 - 반드시 이 code 일 때만. 이력에는 토스가 준 code/message 를 그대로 남겨 추적한다.
+        // 400 이라고 모두 성공으로 보면 안 된다 - 반드시 이 code 일 때만. 삭제된 것으로 보고 성공 이력을 남긴다(토스가 준 code/message 는 아래 로그로 추적).
         if (TOSS_CODE_ALREADY_REMOVED_BILLING_KEY.equals(errCode)) {
-            logger.warn("토스에서 이미 삭제된 빌링키 - DB 만 정리하고 성공 처리 - mcustNo: {}, acntSeq: {}, status: {}, message: {}",
-                    account.getMcustNo(), account.getAcntSeq(), statusCode, errMessage);
-            saveTossBillingKeyDeleteFailHis(account, statusCode, errCode, errMessage);
+            logger.warn("토스에서 이미 삭제된 빌링키 - 삭제 성공으로 처리하고 DB 를 정리한다 - mcustNo: {}, acntSeq: {}, status: {}, code: {}, message: {}",
+                    account.getMcustNo(), account.getAcntSeq(), statusCode, errCode, errMessage);
+            saveTossBillingKeyDeleteSuccessHis(account, statusCode);
             return;
         }
 
