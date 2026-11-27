@@ -1,7 +1,10 @@
 package hmmbl.pe.peb.service.impl;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import hmmbl.pe.pea.service.PEAAutoChargeService;
 import hmmbl.pe.pea.service.dao.PEAAutoChargeDAO;
+import hmmbl.pe.pea.vo.PEAAutoChargeReq;
+import hmmbl.pe.pea.vo.PEAAutoChargeResVO;
 import hmmbl.pe.pea.vo.PEAAutoChargeVO;
 import hmmbl.pe.peb.service.PEBChargeAuthPushSender;
 import hmmbl.pe.peb.service.dao.PEBChargeAuthDAO;
@@ -19,6 +22,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -59,6 +63,15 @@ public class PEBChargeAuthServiceImplTest {
         }
 
         @Override
+        public Boolean expire(String key, long timeout, TimeUnit unit) {
+            if (value(key) == null) {
+                return false;
+            }
+            expiresAt.put(key, clock.now + unit.toMillis(timeout));
+            return true;
+        }
+
+        @Override
         public Boolean delete(String key) {
             expiresAt.remove(key);
             return values.remove(key) != null;
@@ -87,7 +100,9 @@ public class PEBChargeAuthServiceImplTest {
                                     return false;
                                 }
                                 values.put(key, (String) args[1]);
-                                expiresAt.put(key, clock.now + ((Long) args[2]) * 1000L);
+                                if (args.length > 2) {   // setIfAbsent(key, value, timeout, unit)
+                                    expiresAt.put(key, clock.now + ((Long) args[2]) * 1000L);
+                                }   // setIfAbsent(key, value) 는 만료 없이 저장 (이후 expire 로 만료를 건다)
                                 return true;
                             case "get":
                                 return value(key);
@@ -215,6 +230,27 @@ public class PEBChargeAuthServiceImplTest {
     private FakeRedisTemplate redis;
     private PEBChargeAuthServiceImpl service;
 
+    // 토스 자동충전 결제(requestAutoCharge)만 가로채는 가짜 서비스. 실제 토스/나이스 호출 없이 "무엇을 넘겼는지"만 기록한다.
+    private final List<PEAAutoChargeReq.Charge> paidCharges = new ArrayList<>();
+    private boolean failPayment;
+    private final PEAAutoChargeService autoChargeService = (PEAAutoChargeService) Proxy.newProxyInstance(
+            PEAAutoChargeService.class.getClassLoader(), new Class<?>[] {PEAAutoChargeService.class},
+            (proxy, method, args) -> {
+                if (!"requestAutoCharge".equals(method.getName())) {
+                    throw new UnsupportedOperationException(method.getName());
+                }
+                if (failPayment) {
+                    throw new IllegalStateException("토스 결제 실패");
+                }
+                paidCharges.add((PEAAutoChargeReq.Charge) args[0]);
+                PEAAutoChargeResVO res = new PEAAutoChargeResVO();
+                res.setMcustNo(((PEAAutoChargeReq.Charge) args[0]).getMcustNo());
+                res.setPaymentKey("PAYKEY" + paidCharges.size());
+                res.setOrderId("ORDER" + paidCharges.size());
+                res.setStatus("SUCCESS");
+                return res;
+            });
+
     @BeforeEach
     void setUp() {
         clock = new FakeClock();
@@ -224,7 +260,7 @@ public class PEBChargeAuthServiceImplTest {
         accountDao.setAccount("우리은행", "1002123457392");
         pushSender = new RecordingPushSender();
         redis = new FakeRedisTemplate(clock);
-        service = new PEBChargeAuthServiceImpl(redis, pushSender, dao, accountDao.dao, ledgerDao) {
+        service = new PEBChargeAuthServiceImpl(redis, pushSender, dao, accountDao.dao, ledgerDao, autoChargeService) {
             @Override
             protected long nowMillis() {
                 return clock.now;
@@ -516,5 +552,101 @@ public class PEBChargeAuthServiceImplTest {
         assertThrows(IllegalStateException.class, () -> service.getChargeResult("TEST0001", "999"));
         assertThrows(IllegalArgumentException.class, () -> service.getChargeResult("TEST0001", ""));
         assertThrows(IllegalArgumentException.class, () -> service.getChargeResult(null, aprvlLedgNo));
+    }
+
+    // ===== executeAutoCharge: Redis 의 금액/계좌순번으로 토스 자동충전 결제 =====
+
+    @Test
+    void 인증이_끝나면_Redis에_저장된_금액과_계좌순번으로_결제한다() throws Exception {
+        String authId = approvedAuthId();   // pushReq: 100,000원, acntSeq 1
+
+        PEAAutoChargeResVO res = service.executeAutoCharge("TEST0001", authId);
+
+        assertEquals(1, paidCharges.size());
+        assertEquals("TEST0001", paidCharges.get(0).getMcustNo());
+        assertEquals(100000, paidCharges.get(0).getChargeAmt());
+        assertEquals(1, paidCharges.get(0).getAcntSeq());
+        assertEquals("PAYKEY1", res.getPaymentKey());
+    }
+
+    @Test
+    void 인증이_끝나지_않았거나_남의_요청이면_결제하지_않는다() throws Exception {
+        String pendingId = service.requestAuthPush(pushReq()).getAuthId();
+        assertThrows(IllegalStateException.class, () -> service.executeAutoCharge("TEST0001", pendingId));
+
+        String approvedId = approvedAuthId();
+        assertThrows(IllegalStateException.class, () -> service.executeAutoCharge("OTHER001", approvedId));
+        assertThrows(IllegalStateException.class, () -> service.executeAutoCharge(null, approvedId));
+
+        assertEquals(0, paidCharges.size());
+    }
+
+    @Test
+    void 같은_인증으로_여러번_불러도_결제는_한번만_되고_같은_결과를_돌려준다() throws Exception {
+        String authId = approvedAuthId();
+
+        PEAAutoChargeResVO first = service.executeAutoCharge("TEST0001", authId);
+        PEAAutoChargeResVO second = service.executeAutoCharge("TEST0001", authId);
+
+        assertEquals(1, paidCharges.size());
+        assertEquals(first.getPaymentKey(), second.getPaymentKey());
+        assertEquals(first.getOrderId(), second.getOrderId());
+    }
+
+    @Test
+    void 결제가_실패하면_잠금을_풀어서_다시_시도할_수_있다() throws Exception {
+        String authId = approvedAuthId();
+        failPayment = true;
+        assertThrows(IllegalStateException.class, () -> service.executeAutoCharge("TEST0001", authId));
+
+        failPayment = false;
+        PEAAutoChargeResVO res = service.executeAutoCharge("TEST0001", authId);
+
+        assertEquals("PAYKEY1", res.getPaymentKey());
+        assertEquals(1, paidCharges.size());
+    }
+
+    // ===== resendAuthPush: [인증 다시 보내기]는 이전 authId 만 받고 Redis 의 금액/계좌순번을 쓴다 =====
+
+    @Test
+    void 다시_보내면_Redis의_금액과_계좌순번으로_새_인증을_만들고_이전_요청은_지운다() throws Exception {
+        String oldAuthId = service.requestAuthPush(pushReq()).getAuthId();   // 100,000원, acntSeq 1
+        accountDao.lastFilter = null;
+
+        PEBChargeAuthResVO.Push res = service.resendAuthPush("TEST0001", oldAuthId);
+
+        assertNotNull(res.getAuthId());
+        assertFalse(oldAuthId.equals(res.getAuthId()));
+        assertEquals("PENDING", res.getStatus());
+        assertEquals(180, res.getRemainSec());
+        assertEquals(2, pushSender.sent.size());                        // 푸시가 다시 나갔다
+        assertEquals(1, accountDao.lastFilter.getAcntSeq());            // 저장돼 있던 계좌순번으로 조회
+        assertTrue(res.getPushMessage().contains("100,000원"), res.getPushMessage());   // 저장돼 있던 금액
+        assertThrows(IllegalStateException.class, () -> service.getAuthStatus(oldAuthId));   // 이전 요청은 지워졌다
+    }
+
+    @Test
+    void 이전_요청이_이미_지워졌으면_새로_만들지_않고_EXPIRED만_돌려준다() throws Exception {
+        String oldAuthId = service.requestAuthPush(pushReq()).getAuthId();
+        clock.advanceSec(180 + 60 + 1);   // 유효시간 + 여유시간이 지나 Redis 에서 지워진다
+
+        PEBChargeAuthResVO.Push res = service.resendAuthPush("TEST0001", oldAuthId);
+
+        assertEquals("EXPIRED", res.getStatus());
+        assertNull(res.getAuthId());
+        assertEquals(1, pushSender.sent.size());   // 푸시를 또 보내지 않는다
+    }
+
+    @Test
+    void 남의_요청이거나_인증이_끝난_요청은_다시_보낼_수_없다() throws Exception {
+        String authId = service.requestAuthPush(pushReq()).getAuthId();
+        assertThrows(IllegalStateException.class, () -> service.resendAuthPush("OTHER001", authId));
+
+        service.approveAuthForTest(authId);
+        assertThrows(IllegalStateException.class, () -> service.resendAuthPush("TEST0001", authId));
+
+        assertThrows(IllegalArgumentException.class, () -> service.resendAuthPush("TEST0001", " "));
+        assertThrows(IllegalArgumentException.class, () -> service.resendAuthPush(null, authId));
+        assertEquals(1, pushSender.sent.size());
     }
 }

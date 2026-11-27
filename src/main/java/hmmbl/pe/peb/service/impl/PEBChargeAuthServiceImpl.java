@@ -2,7 +2,10 @@ package hmmbl.pe.peb.service.impl;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import hmmbl.pe.pea.service.PEAAutoChargeService;
 import hmmbl.pe.pea.service.dao.PEAAutoChargeDAO;
+import hmmbl.pe.pea.vo.PEAAutoChargeReq;
+import hmmbl.pe.pea.vo.PEAAutoChargeResVO;
 import hmmbl.pe.pea.vo.PEAAutoChargeVO;
 import hmmbl.pe.peb.service.PEBChargeAuthPushSender;
 import hmmbl.pe.peb.service.PEBChargeAuthService;
@@ -79,6 +82,9 @@ public class PEBChargeAuthServiceImpl implements PEBChargeAuthService {
     // [로컬 더미 충전] 충전 직전 포인트로 쓰는 고정값. 회사에서는 실제 충전 처리가 원장에 쌓은 값이 나온다.
     static final long DUMMY_BEFORE_PNT = 2000L;
 
+    // 토스 결제 주문명. /autoCharge.nhd 는 화면이 보내지만 여기서는 Redis 값만 쓰므로 서버가 정한다.
+    private static final String AUTO_CHARGE_ORDER_NAME = "H.Point 포인트 충전";
+
     // QR(바코드)로 만들 값의 주소: hpoint://chrgAuthPtnr?msg={앱에 보여줄 문구}&vlidEndDtm={인증 만료 시각}
     private static final String QR_VALUE_PREFIX = "hpoint://chrgAuthPtnr";
     // 만료 시각(vlidEndDtm) 형식. OTC 발급(PEAOtcServiceImpl)이 쓰는 형식과 같다.
@@ -87,7 +93,8 @@ public class PEBChargeAuthServiceImpl implements PEBChargeAuthService {
     private static final DateTimeFormatter PUSH_DATE_FORMAT = DateTimeFormatter.ofPattern("yyyy.MM.dd");
 
     // Redis 에 JSON 으로 저장되는 인증 요청(Map)의 키: mcustNo, chrgAmt, acntSeq, dbStartDtm(인증 시작 DB 시각, yyyyMMddHHmmss),
-    // createdAtMillis(인증 시작 WAS 시각 - 남은 시간/만료 계산용), qrValue(QR 으로 만들 값), status, approvedCertSeq, testApproved([테스트용] 앱 인증 없이 승인), aprvlLedgNo(충전이 끝난 뒤 승인원장번호)
+    // createdAtMillis(인증 시작 WAS 시각 - 남은 시간/만료 계산용), qrValue(QR 으로 만들 값), status, approvedCertSeq, testApproved([테스트용] 앱 인증 없이 승인), aprvlLedgNo(충전이 끝난 뒤 승인원장번호),
+    // paymentKey/orderId/payStatus/payMessage(executeAutoCharge 결제가 끝난 뒤 결과)
 
     // 인증 요청/쓴 인증 row 표시를 잠깐 저장하는 Redis
     private final StringRedisTemplate redisTemplate;
@@ -97,6 +104,8 @@ public class PEBChargeAuthServiceImpl implements PEBChargeAuthService {
     private final PEAAutoChargeDAO peaAutoChargeDAO;
     // 충전 원장(충전 전/후 포인트) 조회, 로컬 더미 충전의 원장 저장용
     private final PEBChargeLedgerDAO ledgerDao;
+    // 토스 자동충전 결제(빌링키 결제 → 나이스 충전). executeAutoCharge 가 Redis 값으로 이 서비스의 requestAutoCharge 를 부른다.
+    private final PEAAutoChargeService peaAutoChargeService;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
 
@@ -163,6 +172,44 @@ public class PEBChargeAuthServiceImpl implements PEBChargeAuthService {
     }
 
     @Override
+    public PEBChargeAuthResVO.Push resendAuthPush(String mcustNo, String authId) throws Exception {
+        if (isBlank(mcustNo) || isBlank(authId)) {
+            throw new IllegalArgumentException("고객번호와 인증 요청번호는 필수입니다.");
+        }
+
+        // 이전 요청이 Redis 에 없으면(만료 후 여유 시간도 지남) 금액/계좌를 알 수 없다. 오류가 아니라 EXPIRED 로 알려서 화면이 처음부터 다시 시작하게 한다.
+        String json = redisTemplate.opsForValue().get(String.format("%s:event:authpush", authId));
+        if (json == null) {
+            logger.info("충전 인증 다시 보내기 - 이전 요청이 이미 지워짐. mcustNo: {}, authId: {}", mcustNo, authId);
+            PEBChargeAuthResVO.Push expired = new PEBChargeAuthResVO.Push();
+            expired.setStatus(STATUS_EXPIRED);
+            return expired;
+        }
+        Map<String, Object> map = objectMapper.readValue(json, new TypeReference<Map<String, Object>>() { });
+
+        // 로그인한 본인의 요청만 다시 보낼 수 있다.
+        if (!mcustNo.equals(map.get("mcustNo"))) {
+            throw new IllegalStateException("본인의 충전 요청이 아닙니다.");
+        }
+        // 인증이 끝났거나 결제까지 끝난 요청은 다시 보낼 이유가 없다. (인증을 또 받게 하거나 같은 금액을 한 번 더 결제하게 만들지 않는다)
+        if (STATUS_APPROVED.equals(map.get("status")) || map.get("paymentKey") != null || map.get("aprvlLedgNo") != null) {
+            throw new IllegalStateException("이미 인증이 완료된 요청은 다시 보낼 수 없습니다.");
+        }
+
+        // 금액과 계좌순번은 요청이 아니라 처음 인증 요청 때 Redis 에 저장해 둔 값을 쓴다.
+        PEBChargeAuthReq.AuthPush reqVO = new PEBChargeAuthReq.AuthPush();
+        reqVO.setMcustNo(mcustNo);
+        reqVO.setChrgAmt((int) longOf(map, "chrgAmt"));
+        reqVO.setAcntSeq((int) longOf(map, "acntSeq"));
+        PEBChargeAuthResVO.Push resVO = requestAuthPush(reqVO);
+
+        // 새 요청이 만들어진 뒤에 이전 요청을 지운다. (새 요청 만들기가 실패하면 이전 요청은 그대로 남는다)
+        redisTemplate.delete(String.format("%s:event:authpush", authId));
+        logger.info("충전 인증 다시 보내기 - mcustNo: {}, 이전 authId: {}, 새 authId: {}", mcustNo, authId, resVO.getAuthId());
+        return resVO;
+    }
+
+    @Override
     public PEBChargeAuthResVO.Status getAuthStatus(String authId) throws Exception {
         Map<String, Object> map = getAuthMap(authId);
 
@@ -210,8 +257,7 @@ public class PEBChargeAuthServiceImpl implements PEBChargeAuthService {
 
         // 동시에 두 번 들어와도 충전은 한 번만 하도록, 인증 요청번호 단위로 잠금을 잡은 쪽만 충전한다.
         String lockKey = String.format("%s:event:authcharge", authId);
-        Boolean locked = redisTemplate.opsForValue().setIfAbsent(lockKey, "1", KEEP_AFTER_APPROVED_SEC, TimeUnit.SECONDS);
-        if (!Boolean.TRUE.equals(locked)) {
+        if (!tryLock(lockKey)) {
             // 다른 요청이 충전 중이거나 방금 끝났다. 끝났다면 그 결과를 돌려준다.
             Map<String, Object> latestMap = getAuthMap(authId);
             if (latestMap.get("aprvlLedgNo") != null) {
@@ -241,6 +287,90 @@ public class PEBChargeAuthServiceImpl implements PEBChargeAuthService {
             redisTemplate.delete(lockKey);
             throw e;
         }
+    }
+
+    @Override
+    public PEAAutoChargeResVO executeAutoCharge(String mcustNo, String authId) throws Exception {
+        Map<String, Object> map = getAuthMap(authId);
+
+        // 로그인한 본인의 인증 요청만 결제할 수 있다. (authId 만 알면 남의 요청으로 결제하는 것을 막는다)
+        if (isBlank(mcustNo) || !mcustNo.equals(map.get("mcustNo"))) {
+            throw new IllegalStateException("본인의 충전 요청이 아닙니다.");
+        }
+        // 인증이 끝난 요청만 결제한다. (화면이 직접 부르더라도 서버가 다시 확인)
+        if (!STATUS_APPROVED.equals(map.get("status"))) {
+            throw new IllegalStateException("인증이 완료되지 않은 요청은 결제할 수 없습니다.");
+        }
+        // 이미 결제가 끝난 요청이면 결제를 또 하지 않고 같은 결과를 돌려준다. (재시도/새로고침 대비)
+        if (map.get("paymentKey") != null) {
+            return toAutoChargeRes(map);
+        }
+
+        // 동시에 두 번 들어와도 결제는 한 번만 하도록, 인증 요청번호 단위로 잠금을 잡은 쪽만 결제한다.
+        String lockKey = String.format("%s:event:autocharge", authId);
+        if (!tryLock(lockKey)) {
+            Map<String, Object> latestMap = getAuthMap(authId);
+            if (latestMap.get("paymentKey") != null) {
+                return toAutoChargeRes(latestMap);
+            }
+            throw new IllegalStateException("결제를 처리하고 있어요. 잠시 후 다시 확인해주세요.");
+        }
+
+        try {
+            // 금액과 계좌순번은 요청이 아니라 인증 요청 때 Redis 에 저장해 둔 값을 쓴다. (회원번호는 위에서 본인 확인을 마친 값)
+            PEAAutoChargeReq.Charge charge = new PEAAutoChargeReq.Charge();
+            charge.setMcustNo(mcustNo);
+            charge.setChargeAmt((int) longOf(map, "chrgAmt"));
+            charge.setAcntSeq((int) longOf(map, "acntSeq"));
+            charge.setOrderName(AUTO_CHARGE_ORDER_NAME);
+            // TODO 회사: customerEmail/customerName 은 /autoCharge.nhd 와 같이 세션 정보로 채운다. (여기서도 @JsonIgnore 값이라 서버가 채워야 함)
+
+            PEAAutoChargeResVO resVO = peaAutoChargeService.requestAutoCharge(charge);
+
+            map.put("paymentKey", resVO.getPaymentKey());
+            map.put("orderId", resVO.getOrderId());
+            map.put("payStatus", resVO.getStatus());
+            map.put("payMessage", resVO.getMessage());
+            redisUpdateAuth(authId, map, KEEP_AFTER_APPROVED_SEC);
+            logger.info("자동충전 결제 완료 - mcustNo: {}, authId: {}, orderId: {}", mcustNo, authId, resVO.getOrderId());
+            return resVO;
+        } catch (Exception e) {
+            // 결제가 안 됐으니 잠금을 풀어서 [다시 시도]가 가능하게 한다.
+            redisTemplate.delete(lockKey);
+            throw e;
+        }
+    }
+
+    /**
+     * 잠금을 잡는다. 키가 없을 때만 넣고(setIfAbsent) 잡은 쪽에서만 만료 시간을 건다. 동시에 들어와도 잡는 쪽은 한 명뿐이다.
+     * setIfAbsent(key, value) 와 expire 를 따로 부르는 이유: 4개짜리 setIfAbsent(key, value, timeout, unit)는 spring-data-redis 2.1 부터 있어서,
+     * 그보다 낮은 버전(회사)에서도 같은 코드가 돌게 두 단계로 나눴다.
+     * 두 호출 사이에 서버가 죽으면 만료 없는 키가 남을 수 있는데, 키가 인증 요청번호(UUID) 단위라 그 요청 한 건만 막힌다(다시 인증하면 새 번호).
+     *
+     * @return 잠금을 잡았으면 true, 이미 다른 요청이 잡고 있으면 false
+     */
+    private boolean tryLock(String lockKey) {
+        Boolean locked = redisTemplate.opsForValue().setIfAbsent(lockKey, "1");
+        if (!Boolean.TRUE.equals(locked)) {
+            return false;
+        }
+        try {
+            redisTemplate.expire(lockKey, KEEP_AFTER_APPROVED_SEC, TimeUnit.SECONDS);
+        } catch (RuntimeException e) {
+            redisTemplate.delete(lockKey);   // 만료를 못 걸었으면 잠금이 영원히 남지 않게 지운다
+            throw e;
+        }
+        return true;
+    }
+
+    private PEAAutoChargeResVO toAutoChargeRes(Map<String, Object> map) {
+        PEAAutoChargeResVO resVO = new PEAAutoChargeResVO();
+        resVO.setMcustNo((String) map.get("mcustNo"));
+        resVO.setPaymentKey((String) map.get("paymentKey"));
+        resVO.setOrderId((String) map.get("orderId"));
+        resVO.setStatus((String) map.get("payStatus"));
+        resVO.setMessage((String) map.get("payMessage"));
+        return resVO;
     }
 
     @Override

@@ -1,5 +1,6 @@
 package hmmbl.pe.peb.web;
 
+import hmmbl.pe.pea.vo.PEAAutoChargeResVO;
 import hmmbl.pe.util.PELoginCustUtil;
 import hmfrnt.web.BaseController;
 import hmfrnt.web.ResultData;
@@ -27,8 +28,10 @@ import org.springframework.web.bind.annotation.ResponseBody;
  *
  * <ol>
  *   <li>{@code chargeAuthPush.nhd}  - 인증 요청 저장(Redis 자리) + 앱 푸시 발송(껍데기)</li>
+ *   <li>{@code chargeAuthResend.nhd} - [인증 다시 보내기]. 이전 authId 만 받아 Redis 의 금액/계좌순번으로 새 인증 요청 + 푸시 재발송</li>
  *   <li>{@code chargeAuthStatus.nhd} - 인증 상태 폴링 (PENDING / APPROVED / EXPIRED).
  *       인증 시작 후 3분 안에 CU_SIMP_CERT_HIS 에 이 고객의 간편인증 row가 생겼으면 APPROVED</li>
+ *   <li>{@code chargeByAuth.nhd} - 인증이 끝난 요청의 Redis 금액/계좌순번으로 토스 자동충전 결제</li>
  *   <li>{@code chargeAuthApproveTest.nhd} - [테스트용] 앱 인증 없이 승인 처리. 운영 배포 금지</li>
  * </ol>
  *
@@ -57,6 +60,20 @@ public class PEBChargeAuthController extends BaseController {
             return ResultData.success(pebChargeAuthService.requestAuthPush(reqVO));
         } catch (Exception e) {
             logger.error("충전 인증 요청 실패 - mcustNo: {}", reqVO.getMcustNo(), e);
+            return ResultData.fail(e.getMessage());
+        }
+    }
+
+    /** 인증 다시 보내기. 이전 인증 요청번호만 받고, 금액/계좌순번은 Redis 에 저장된 값을 쓴다. */
+    @Operation(summary = "충전 인증 다시 보내기", description = "이전 인증 요청번호(authId)만 받아 Redis 의 금액/계좌순번으로 인증 요청을 새로 만들고 앱 푸시를 다시 보낸다. 이전 요청이 이미 지워졌으면 status=EXPIRED 만 돌려주니 충전하기 화면에서 처음부터 다시 진행한다.")
+    @RequestMapping(value = "/chargeAuthResend.nhd", method = RequestMethod.POST)
+    @ResponseBody
+    public ResultData<PEBChargeAuthResVO.Push> resendAuthPush(@RequestBody PEBChargeAuthReq.AuthId reqVO) {
+        try {
+            // 회원번호는 로그인 정보(세션)에서 받는다. Redis 에 저장된 회원번호와 다르면 서비스가 거부한다.
+            return ResultData.success(pebChargeAuthService.resendAuthPush(PELoginCustUtil.getMcustNo(), reqVO.getAuthId()));
+        } catch (Exception e) {
+            logger.error("충전 인증 다시 보내기 실패 - authId: {}", reqVO.getAuthId(), e);
             return ResultData.fail(e.getMessage());
         }
     }
@@ -96,6 +113,23 @@ public class PEBChargeAuthController extends BaseController {
             return ResultData.success(pebChargeAuthService.executeCharge(reqVO.getAuthId()));
         } catch (Exception e) {
             logger.error("충전 실행 실패 - authId: {}", reqVO.getAuthId(), e);
+            return ResultData.fail(e.getMessage());
+        }
+    }
+
+    /**
+     * 인증이 끝난 요청으로 토스 자동충전 결제. 금액/계좌순번은 요청이 아니라 인증 요청 때 Redis 에 저장한 값을 쓴다.
+     * ({@code /pe/pea/autoCharge.nhd} 는 금액/계좌순번을 요청으로 받는 기존 API 라 그대로 두고, 이 API 는 authId 만 받는다)
+     */
+    @Operation(summary = "충전 결제(Redis 값 기준)", description = "인증이 완료(APPROVED)된 요청번호(authId)만 받아, Redis 에 저장된 금액/계좌순번으로 토스 자동충전 결제를 한다. 같은 요청번호로 다시 불러도 결제는 한 번만 된다.")
+    @RequestMapping(value = "/chargeByAuth.nhd", method = RequestMethod.POST)
+    @ResponseBody
+    public ResultData<PEAAutoChargeResVO> chargeByAuth(@RequestBody PEBChargeAuthReq.AuthId reqVO) {
+        try {
+            // 회원번호는 로그인 정보(세션)에서 받는다. Redis 에 저장된 회원번호와 다르면 서비스가 거부한다.
+            return ResultData.success(pebChargeAuthService.executeAutoCharge(PELoginCustUtil.getMcustNo(), reqVO.getAuthId()));
+        } catch (Exception e) {
+            logger.error("충전 결제(Redis 값 기준) 실패 - authId: {}", reqVO.getAuthId(), e);
             return ResultData.fail(e.getMessage());
         }
     }

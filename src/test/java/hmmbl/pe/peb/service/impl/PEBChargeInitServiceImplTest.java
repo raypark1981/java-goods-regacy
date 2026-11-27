@@ -79,6 +79,15 @@ public class PEBChargeInitServiceImplTest {
     }
 
     @Test
+    public void 충전가능금액은_1000원_단위로_절삭한다() {
+        assertEquals(32_000, PEBChargeInitServiceImpl.truncateToChargeUnit(32_100));
+        assertEquals(32_000, PEBChargeInitServiceImpl.truncateToChargeUnit(32_999));
+        assertEquals(32_000, PEBChargeInitServiceImpl.truncateToChargeUnit(32_000));
+        assertEquals(0, PEBChargeInitServiceImpl.truncateToChargeUnit(999));
+        assertEquals(0, PEBChargeInitServiceImpl.truncateToChargeUnit(-500));
+    }
+
+    @Test
     public void 고객번호가_없으면_예외() {
         assertThrows(IllegalArgumentException.class, () -> service(Collections.emptyList()).getChargeInit(""));
     }

@@ -35,6 +35,9 @@ public class PEBChargeInitServiceImpl implements PEBChargeInitService {
     private static final int DUMMY_CHRG_AVAL_PNT = 1_998_000;
     private static final int DUMMY_AVAL_PNT = 2_000;
 
+    // 충전은 1,000원 단위로만 가능 → 충전가능금액도 이 단위로 절삭
+    private static final int CHARGE_UNIT = 1_000;
+
     @Override
     public PEBChargeInitResVO.Init getChargeInit(String mcustNo) {
         logger.debug("getChargeInit start - mcustNo: {}", mcustNo);
@@ -44,7 +47,7 @@ public class PEBChargeInitServiceImpl implements PEBChargeInitService {
         }
 
         PEBChargeInitResVO.Init init = new PEBChargeInitResVO.Init();
-        init.setChrgAvalPnt(DUMMY_CHRG_AVAL_PNT);
+        init.setChrgAvalPnt(truncateToChargeUnit(DUMMY_CHRG_AVAL_PNT));
         init.setAvalPnt(DUMMY_AVAL_PNT);
         init.setCampaignList(buildDummyCampaignList());
         init.setLinkedAcnt(findLinkedAcnt(mcustNo));
@@ -52,6 +55,14 @@ public class PEBChargeInitServiceImpl implements PEBChargeInitService {
 
         logger.debug("getChargeInit end");
         return init;
+    }
+
+    // 충전가능금액은 충전 단위(1,000원)로 절삭해서 내려준다. 예) 32,100 → 32,000. 음수는 0.
+    static int truncateToChargeUnit(int amount) {
+        if (amount <= 0) {
+            return 0;
+        }
+        return amount / CHARGE_UNIT * CHARGE_UNIT;
     }
 
     // 이 고객의 연동계좌(충전에 쓸 1순위 계좌)를 DB 에서 찾는다. 등록된 계좌가 없으면 null.
