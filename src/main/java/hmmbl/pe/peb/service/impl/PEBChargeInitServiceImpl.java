@@ -2,6 +2,7 @@ package hmmbl.pe.peb.service.impl;
 
 import hmmbl.pe.pea.service.dao.PEAAutoChargeDAO;
 import hmmbl.pe.pea.vo.PEAAutoChargeVO;
+import hmmbl.pe.pea.vo.PEAAutoChrgReqDtlVO;
 import hmmbl.pe.peb.service.PEBChargeInitService;
 import hmmbl.pe.peb.vo.PEBChargeInitResVO;
 import lombok.RequiredArgsConstructor;
@@ -20,6 +21,7 @@ import java.util.List;
  *   <li>chrgAvalPnt / avalPnt : 회원 보유포인트·충전가능포인트 조회 (chargeWebInfo 의 hdgm.chrgAvalPnt / avalPnt 와 같은 출처)</li>
  *   <li>campaignList : 진행 중인 충전 캠페인 조회 (CP_CAMP_MST + CP_OFR_MST). 없으면 빈 목록, 여러 건이면 건수만큼 내려준다</li>
  *   <li>linkedAcnt : <b>실제 DB 조회</b>. 이 고객의 충전계좌 목록(selectChrgAcntList, 삭제 제외)의 첫 번째 계좌. 계좌가 없으면 null</li>
+ *   <li>autoChrgYn : <b>실제 DB 조회</b>. 자동충전 설정(selectAutoChrgReqDtl)의 AUTO_CHRG_YN. 설정 이력이 없으면 N</li>
  *   <li>noticeList : 공통코드 또는 CMS</li>
  * </ul>
  */
@@ -51,6 +53,7 @@ public class PEBChargeInitServiceImpl implements PEBChargeInitService {
         init.setAvalPnt(DUMMY_AVAL_PNT);
         init.setCampaignList(buildDummyCampaignList());
         init.setLinkedAcnt(findLinkedAcnt(mcustNo));
+        init.setAutoChrgYn(findAutoChrgYn(mcustNo));
         init.setNoticeList(buildDummyNoticeList());
 
         logger.debug("getChargeInit end");
@@ -63,6 +66,15 @@ public class PEBChargeInitServiceImpl implements PEBChargeInitService {
             return 0;
         }
         return amount / CHARGE_UNIT * CHARGE_UNIT;
+    }
+
+    // 자동충전 설정 여부. 설정 이력이 없거나 AUTO_CHRG_YN 이 'Y' 가 아니면 'N'. (주문서 연동정보 조회와 같은 기준)
+    private String findAutoChrgYn(String mcustNo) {
+        PEAAutoChrgReqDtlVO autoChrg = peaAutoChargeDAO.selectAutoChrgReqDtl(mcustNo);
+        if (autoChrg != null && "Y".equals(autoChrg.getAutoChrgYn())) {
+            return "Y";
+        }
+        return "N";
     }
 
     // 이 고객의 연동계좌(충전에 쓸 1순위 계좌)를 DB 에서 찾는다. 등록된 계좌가 없으면 null.

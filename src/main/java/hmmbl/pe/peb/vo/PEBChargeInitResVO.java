@@ -33,6 +33,9 @@ public class PEBChargeInitResVO {
         @Schema(description = "연동계좌(1순위 계좌). 없으면 null - 계좌 등록 화면으로 보내야 한다")
         private LinkedAcnt linkedAcnt;
 
+        @Schema(description = "자동충전 설정 여부(AP_CUST_AUTO_CHRG_REQ_DTL.AUTO_CHRG_YN). 설정 이력이 없어도 N. N 이면 화면이 안내 팝업을 띄우고 충전 화면을 벗어난다", example = "Y")
+        private String autoChrgYn;
+
         @Schema(description = "[?] 클릭 시 보여줄 충전 유의사항 목록")
         private List<Notice> noticeList;
     }

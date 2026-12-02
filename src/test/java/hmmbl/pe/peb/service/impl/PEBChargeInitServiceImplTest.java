@@ -2,6 +2,7 @@ package hmmbl.pe.peb.service.impl;
 
 import hmmbl.pe.pea.service.dao.PEAAutoChargeDAO;
 import hmmbl.pe.pea.vo.PEAAutoChargeVO;
+import hmmbl.pe.pea.vo.PEAAutoChrgReqDtlVO;
 import hmmbl.pe.peb.vo.PEBChargeInitResVO;
 import org.junit.jupiter.api.Test;
 
@@ -31,6 +32,9 @@ public class PEBChargeInitServiceImplTest {
         return account;
     }
 
+    /** 자동충전 설정 조회 결과. null 이면 설정 이력이 없는 고객. */
+    private PEAAutoChrgReqDtlVO autoChrgSetting;
+
     private PEBChargeInitServiceImpl service(List<PEAAutoChargeVO> accounts) {
         PEAAutoChargeDAO dao = (PEAAutoChargeDAO) Proxy.newProxyInstance(
                 PEAAutoChargeDAO.class.getClassLoader(), new Class<?>[]{PEAAutoChargeDAO.class},
@@ -38,6 +42,9 @@ public class PEBChargeInitServiceImplTest {
                     if ("selectChrgAcntList".equals(method.getName())) {
                         queriedFilters.add((PEAAutoChargeVO) args[0]);
                         return accounts;
+                    }
+                    if ("selectAutoChrgReqDtl".equals(method.getName())) {
+                        return autoChrgSetting;
                     }
                     return null;
                 });
@@ -76,6 +83,18 @@ public class PEBChargeInitServiceImplTest {
     @Test
     public void 등록된_계좌가_없으면_연동계좌는_null이다() {
         assertNull(service(Collections.emptyList()).getChargeInit("TEST0001").getLinkedAcnt());
+    }
+
+    @Test
+    public void 자동충전_설정_여부는_Y로_설정된_경우에만_Y이고_이력이_없거나_해제면_N이다() {
+        assertEquals("N", service(Collections.emptyList()).getChargeInit("TEST0001").getAutoChrgYn());
+
+        autoChrgSetting = new PEAAutoChrgReqDtlVO();
+        autoChrgSetting.setAutoChrgYn("N");
+        assertEquals("N", service(Collections.emptyList()).getChargeInit("TEST0001").getAutoChrgYn());
+
+        autoChrgSetting.setAutoChrgYn("Y");
+        assertEquals("Y", service(Collections.emptyList()).getChargeInit("TEST0001").getAutoChrgYn());
     }
 
     @Test
