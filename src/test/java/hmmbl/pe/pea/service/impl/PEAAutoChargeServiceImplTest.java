@@ -450,6 +450,13 @@ public class PEAAutoChargeServiceImplTest {
         final List<String> postedUrls = new ArrayList<>();
         int updateResult = 1;
         int tossStatus = 200;
+        String autoChrgYn = "Y";                                 // 자동충전 설정 여부 (null = 신청 이력 없음)
+        // 1/2순위 재시도용: 2순위 계좌(acntSeq 8, billkey-2) 추가 여부, 앞에서부터 이 횟수만큼 토스 결제를 실패시킴, 첫 호출을 통신 타임아웃으로 만들지
+        boolean withSecondAcnt = false;
+        int tossFailFirstCalls = 0;
+        boolean tossTimeoutFirst = false;
+        int tossCalls = 0;
+        final List<String> notified = new ArrayList<>();         // 고객 실패 알림톡 대상(notifyAutoChargeFail 호출 토스 code)
         int tossCancelStatus = 200;
         String niceAprvlNo = "NICE-APRVL-0001";
         Integer avlbPnt = 500000;
@@ -471,14 +478,27 @@ public class PEAAutoChargeServiceImplTest {
             acnt.setAcntSeq(7);
             acnt.setBillKey("billkey-1");
             acnt.setCustKey("custkey-1");
+            PEAAutoChargeVO acnt2 = new PEAAutoChargeVO();
+            acnt2.setMcustNo("TEST0001");
+            acnt2.setAcntSeq(8);
+            acnt2.setBillKey("billkey-2");
+            acnt2.setCustKey("custkey-1");
             PEAAutoChargeDAO dao = (PEAAutoChargeDAO) Proxy.newProxyInstance(
                     PEAAutoChargeDAO.class.getClassLoader(), new Class<?>[]{PEAAutoChargeDAO.class},
                     (proxy, method, args) -> {
                         switch (method.getName()) {
                             case "selectBillingKey":
-                                return Collections.singletonList(acnt);
+                                return withSecondAcnt ? java.util.Arrays.asList(acnt, acnt2) : Collections.singletonList(acnt);
                             case "selectAvlbPnt":
                                 return avlbPnt;
+                            case "selectAutoChrgReqDtl": {
+                                if (autoChrgYn == null) {
+                                    return null;                        // 자동충전 신청 이력 없음
+                                }
+                                hmmbl.pe.pea.vo.PEAAutoChrgReqDtlVO reqDtl = new hmmbl.pe.pea.vo.PEAAutoChrgReqDtlVO();
+                                reqDtl.setAutoChrgYn(autoChrgYn);
+                                return reqDtl;
+                            }
                             case "selectAutoChrgCancelTargetInfo":
                                 return cancelTarget;
                             case "selectPntAutoChrgHisByPaymentKey":
@@ -526,8 +546,13 @@ public class PEAAutoChargeServiceImplTest {
                         }
                         return res;
                     }
-                    res.put("statusCode", tossStatus);
-                    if (tossStatus == 200) {
+                    tossCalls++;
+                    if (tossTimeoutFirst && tossCalls == 1) {
+                        throw new AutoChargeException("CONN_ERROR", "토스 서버와 통신 중 오류가 발생했습니다.");
+                    }
+                    int status = tossCalls <= tossFailFirstCalls ? 400 : tossStatus;
+                    res.put("statusCode", status);
+                    if (status == 200) {
                         res.put("paymentKey", "PAYKEY-TEST-1");
                         res.put("orderId", requestBody.get("orderId"));
                         res.put("totalAmount", requestBody.get("amount"));
@@ -536,6 +561,11 @@ public class PEAAutoChargeServiceImplTest {
                         res.put("message", "토스 거절");
                     }
                     return res;
+                }
+
+                @Override
+                void notifyAutoChargeFail(String mcustNo, int chargeAmt, String tossCode) {
+                    notified.add(tossCode);
                 }
 
                 @Override
@@ -607,6 +637,103 @@ public class PEAAutoChargeServiceImplTest {
         assertNull(fin.getAlcoTranId());
         assertEquals("10", fin.getTranTypeGbcd());
         assertTrue(fin.getRespMsg().contains("자동충전 결제 실패"));
+    }
+
+    // ===== 자동충전 설정(AUTO_CHRG_YN) 확인 =====
+
+    @Test
+    void 자동충전이_N이면_결제하지_않고_막는다() {
+        Flow f = new Flow();
+        f.autoChrgYn = "N";
+
+        AutoChargeException e = assertThrows(AutoChargeException.class, () -> f.service().requestAutoCharge(posCharge("KEY-OFF")));
+
+        assertEquals("AUTO_CHRG_OFF", e.getErrCd());
+        assertEquals(0, f.tossCalls);                              // 토스 호출 없음
+        assertTrue(f.histories.isEmpty());                         // 결제 시도가 아니라 이력도 없음
+        assertEquals("AUTO_CHRG_OFF", f.updates.get(0).getRespCd());   // 난수 결제KEY 요청이면 실패 코드를 남긴다
+    }
+
+    @Test
+    void 자동충전_신청_이력이_없어도_막는다() {
+        Flow f = new Flow();
+        f.autoChrgYn = null;
+
+        assertThrows(AutoChargeException.class, () -> f.service().requestAutoCharge(posCharge("KEY-NONE")));
+
+        assertEquals(0, f.tossCalls);
+    }
+
+    // ===== 1순위 결제 실패 → 2순위 재시도 =====
+
+    @Test
+    void 일순위_결제가_실패하면_이순위로_한번_더_결제한다() throws Exception {
+        Flow f = new Flow();
+        f.withSecondAcnt = true;
+        f.tossFailFirstCalls = 1;
+
+        PEAAutoChargeResVO res = f.service().requestAutoCharge(posCharge("KEY-P2"));
+
+        assertEquals("PAYKEY-TEST-1", res.getPaymentKey());
+        assertEquals(2, f.tossCalls);
+        assertTrue(f.postedUrls.get(0).endsWith("billkey-1"));     // 1순위로 먼저
+        assertTrue(f.postedUrls.get(1).endsWith("billkey-2"));     // 실패하면 2순위로
+        assertEquals(2, f.histories.size());
+        assertEquals(Integer.valueOf(7), f.histories.get(0).getAcntSeq());
+        assertEquals("02", f.histories.get(0).getProcRstGbcd());   // 1순위 실패 이력
+        assertEquals(Integer.valueOf(8), f.histories.get(1).getAcntSeq());
+        assertEquals("01", f.histories.get(1).getProcRstGbcd());   // 2순위 성공 이력
+        assertTrue(f.notified.isEmpty());                          // 2순위로 성공했으니 실패 알림톡은 없음
+        assertEquals("0000", f.updates.get(f.updates.size() - 1).getRespCd());
+    }
+
+    @Test
+    void 일순위가_성공하면_이순위는_시도하지_않는다() throws Exception {
+        Flow f = new Flow();
+        f.withSecondAcnt = true;
+
+        f.service().requestAutoCharge(posCharge("KEY-P1"));
+
+        assertEquals(1, f.tossCalls);
+        assertTrue(f.postedUrls.get(0).endsWith("billkey-1"));
+    }
+
+    @Test
+    void 일순위_이순위_모두_실패하면_두번_시도하고_마지막_실패를_던진다() {
+        Flow f = new Flow();
+        f.withSecondAcnt = true;
+        f.tossFailFirstCalls = 2;
+
+        AutoChargeException e = assertThrows(AutoChargeException.class, () -> f.service().requestAutoCharge(posCharge("KEY-P3")));
+
+        assertEquals(2, f.tossCalls);                              // 결제는 최대 2번
+        assertTrue(e.getMessage().contains("acntSeq=8"));          // 마지막(2순위) 실패
+        assertEquals(2, f.histories.size());                       // 계좌별 실패 이력
+        assertEquals(Integer.valueOf(7), f.histories.get(0).getAcntSeq());
+        assertEquals(Integer.valueOf(8), f.histories.get(1).getAcntSeq());
+        assertEquals(1, f.notified.size());                        // 알림톡은 최종 실패 때 1번만
+        assertEquals(1, f.updates.size());                         // 난수 테이블 실패 결과도 최종 1번
+    }
+
+    @Test
+    void 일순위가_통신_타임아웃이면_이중결제를_막으려고_이순위로_넘어가지_않는다() {
+        Flow f = new Flow();
+        f.withSecondAcnt = true;
+        f.tossTimeoutFirst = true;
+
+        assertThrows(AutoChargeException.class, () -> f.service().requestAutoCharge(posCharge("KEY-P4")));
+
+        assertEquals(1, f.tossCalls);
+    }
+
+    @Test
+    void 계좌순번을_지정한_요청은_그_계좌_한번만_시도한다() {
+        Flow f = new Flow();                                       // selectBillingKey 가 1건만 돌려주는 경우(acntSeq 지정과 같음)
+        f.tossFailFirstCalls = 1;
+
+        assertThrows(AutoChargeException.class, () -> f.service().requestAutoCharge(posCharge("KEY-P5")));
+
+        assertEquals(1, f.tossCalls);
     }
 
     @Test

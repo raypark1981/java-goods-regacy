@@ -152,6 +152,8 @@ public class PEAAutoChargeFailAlimtalkTest {
                             return Collections.singletonList(acnt);
                         case "selectAvlbPnt":
                             return 500000;
+                        case "selectAutoChrgReqDtl":
+                            return autoChrgOn();   // 자동충전 설정(AUTO_CHRG_YN='Y') 고객
                         default:
                             return null;
                     }
@@ -176,6 +178,12 @@ public class PEAAutoChargeFailAlimtalkTest {
         };
         service.alimtalkSender = sender;
         return service;
+    }
+
+    private static hmmbl.pe.pea.vo.PEAAutoChrgReqDtlVO autoChrgOn() {
+        hmmbl.pe.pea.vo.PEAAutoChrgReqDtlVO vo = new hmmbl.pe.pea.vo.PEAAutoChrgReqDtlVO();
+        vo.setAutoChrgYn("Y");
+        return vo;
     }
 
     private PEAAutoChargeReq.Charge charge() {
@@ -229,5 +237,25 @@ public class PEAAutoChargeFailAlimtalkTest {
         assertThrows(AutoChargeException.class, () -> service.requestAutoCharge(charge()));
 
         assertTrue(sender.sent.isEmpty());
+    }
+
+    @Test
+    void 잔액부족_거절은_응답코드_1255_를_준다() {
+        for (String tossCode : new String[]{"REJECT_ACCOUNT_PAYMENT", "REJECT_ACCOUNT_PAYMENT2"}) {
+            PEAAutoChargeServiceImpl service = serviceWithTossFailure(tossCode, new RecordingSender());
+
+            AutoChargeException e = assertThrows(AutoChargeException.class, () -> service.requestAutoCharge(charge()));
+
+            assertEquals("1255", e.getErrCd());
+        }
+    }
+
+    @Test
+    void 응답코드가_없는_거절은_BILLING_FAILED_를_유지한다() {
+        PEAAutoChargeServiceImpl service = serviceWithTossFailure("REJECT_CARD_PAYMENT", new RecordingSender());
+
+        AutoChargeException e = assertThrows(AutoChargeException.class, () -> service.requestAutoCharge(charge()));
+
+        assertEquals("BILLING_FAILED", e.getErrCd());
     }
 }

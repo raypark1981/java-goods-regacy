@@ -1,6 +1,7 @@
 package hmmbl.pe.pea.web;
 
 import hmmbl.pe.util.PELoginCustUtil;
+import hmmbl.pe.pea.exception.AutoChargeException;
 import hmmbl.pe.pea.service.PEAAutoChargeService;
 import hmmbl.pe.pea.vo.PEAAutoChargeReq;
 import hmmbl.pe.pea.vo.PEAAutoChargeResVO;
@@ -101,6 +102,9 @@ public class PEAAutoChargeController extends BaseController {
         try {
             /* 여기 세션  받는 걸 만들고 , 가정 */
             return ResultData.success(peaAutoChargeService.requestAutoCharge(reqVO));
+        } catch (AutoChargeException e) {
+            logger.error("자동충전 결제 실패 - mcustNo: {}, code: {}", reqVO.getMcustNo(), e.getErrCd(), e);
+            return ResultData.fail(e.getErrCd(), e.getMessage());
         } catch (Exception e) {
             logger.error("자동충전 결제 실패 - mcustNo: {}", reqVO.getMcustNo(), e);
             return ResultData.fail(e.getMessage());
@@ -118,6 +122,9 @@ public class PEAAutoChargeController extends BaseController {
         try {
             PEAAutoChargeReq.Charge chargeVO = peaAutoChargeService.selectAutoChrgTargetInfo(reqVO);
             return ResultData.success(peaAutoChargeService.requestAutoCharge(chargeVO));
+        } catch (AutoChargeException e) {
+            logger.error("자동충전(POS) 결제 실패 - mcustNo: {}, code: {}", reqVO.getMcustNo(), e.getErrCd(), e);
+            return ResultData.fail(e.getErrCd(), e.getMessage());
         } catch (Exception e) {
             logger.error("자동충전(POS) 결제 실패 - mcustNo: {}", reqVO == null ? null : reqVO.getMcustNo(), e);
             return ResultData.fail(e.getMessage());

@@ -77,6 +77,8 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
 
     // 토스 서버와 통신 자체가 실패(연결/응답 시간 초과 등)했을 때 postJson/deleteJson 이 던지는 AutoChargeException.errCd
     private static final String CONN_ERROR_CD = "CONN_ERROR";
+    private static final String BILLING_FAILED_CD = "BILLING_FAILED";   // 응답 코드가 정해지지 않은 결제 실패
+    private static final String AUTO_CHRG_OFF_CD = "AUTO_CHRG_OFF";   // 자동충전 미설정 (결제 요청 전 차단)
 
     // 토스 빌링키 발급 이력(성공/실패)에 남기는 값
     private static final String BILLING_KEY_ISSUE_SUCCESS_MSG = "빌링키 발급 성공"; // 성공 시 RESP_MSG
@@ -325,9 +327,18 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         // reqVO 의 mcustNo/customerEmail/customerName 은 호출하는 쪽이 채워서 넘긴다
         // (회사: 일반 API 는 세션(로그인) 정보, POS 는 selectAutoChrgTargetInfo 가 난수 결제KEY → DB 조회).
 
-        // acntSeq가 있으면 그 계좌 1건, 없으면 1순위/2순위 전체가 1순위 먼저 정렬돼 내려오므로 첫 번째가 1순위 계좌다.
-        // 2순위 재시도는 하지 않는다(예약충전 배치 쪽과 동일 방침) - 1순위만 시도.
-        PEAAutoChargeVO billingAcnt = validationBillingKey(reqVO.getMcustNo(), reqVO.getAcntSeq()).get(0);
+        // 자동충전이 설정(AP_CUST_AUTO_CHRG_REQ_DTL.AUTO_CHRG_YN='Y')돼 있어야 결제한다. 설정 이력이 없거나 'Y'가 아니면 막는다.
+        // 설정을 해제해도 1/2순위 계좌는 남아 있어서(selectBillingKey 는 이 값을 보지 않음) 화면 팝업만으로는 직접 호출을 막지 못한다.
+        // 결제 요청 전에 막는 거라 결제 이력은 남기지 않는다(난수 결제KEY 요청이면 requestAutoCharge 가 실패 코드를 남긴다).
+        PEAAutoChrgReqDtlVO autoChrgReqDtl = peaAutoChargeDAO.selectAutoChrgReqDtl(reqVO.getMcustNo());
+        if (autoChrgReqDtl == null || !"Y".equals(autoChrgReqDtl.getAutoChrgYn())) {
+            logger.warn("자동충전 미설정 고객의 결제 요청 차단 - mcustNo: {}", reqVO.getMcustNo());
+            throw new AutoChargeException(AUTO_CHRG_OFF_CD, "자동충전이 설정되어 있지 않습니다.");
+        }
+
+        // acntSeq가 있으면 그 계좌 1건, 없으면 1순위/2순위 전체가 1순위 먼저 정렬돼 내려온다(최대 2건).
+        // 1순위 토스 결제가 실패하면 2순위로 한 번 더 시도한다(아래 for 문). acntSeq 를 지정한 요청은 그 계좌 1건만 시도한다.
+        List<PEAAutoChargeVO> billingAcnts = validationBillingKey(reqVO.getMcustNo(), reqVO.getAcntSeq());
 
         // AVLB_PNT(가용포인트)는 한도(50만/200만) - 현재잔액이 이미 반영되어 나오는 값이라
         // 최대충전가능금액으로 그대로 쓰면 된다. 행이 없으면(포인트 이력 없음) 0으로 처리한다.
@@ -338,25 +349,41 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
         logger.info("자동충전 금액 산정 완료 - mcustNo: {}, 방식: {}, 요청금액: {}, 최대충전가능금액(가용포인트): {}, 충전금액: {}",
                 reqVO.getMcustNo(), reqVO.getChargeAmtType(), reqVO.getChargeAmt(), maxChargeableAmt, chargeAmt);
 
-        JSONObject tossPayment;
-        try {
-            tossPayment = requestTossBillingPayment(billingAcnt, reqVO, chargeAmt);
-        } catch (Exception e) {
-            Map<String, Object> failHisParams = new HashMap<>();
-            failHisParams.put("mcustNo", reqVO.getMcustNo());
-            failHisParams.put("tranTypeGbcd", TRAN_TYPE_CHRG);
-            failHisParams.put("acntSeq", billingAcnt.getAcntSeq());
-            failHisParams.put("bankGbcd", billingAcnt.getBankGbcd());
-            failHisParams.put("acntNo", billingAcnt.getAcntNo());
-            failHisParams.put("bankAcntNm", billingAcnt.getBankAcntNm());
-            failHisParams.put("realChrgAmt", 0);
-            failHisParams.put("procRstGbcd", PROC_RST_FAIL);
-            failHisParams.put("errMsgCntn", e.getMessage());
-            insertAutoChrgHis(failHisParams);
+        // 1순위 → 2순위 순으로 토스 결제를 시도한다. 한 계좌라도 성공하면 그 계좌로 이후 단계(나이스 충전)를 진행한다.
+        // 실패한 계좌마다 실패 이력을 남기고, 마지막 계좌까지 실패하면 그 실패를 던진다.
+        // 결제 승인 타임아웃(CONN_ERROR)은 토스에서 결제가 됐을 수 있어 다른 계좌로 다시 결제하면 이중 결제가 되므로 넘어가지 않고 바로 던진다.
+        PEAAutoChargeVO billingAcnt = null;
+        JSONObject tossPayment = null;
+        for (int i = 0; i < billingAcnts.size(); i++) {
+            PEAAutoChargeVO candidate = billingAcnts.get(i);
+            boolean lastCandidate = i == billingAcnts.size() - 1;
+            try {
+                // 다음 계좌로 넘어갈 실패는 고객 알림톡을 보내지 않는다(2순위로 성공하면 실패 안내가 나가면 안 됨)
+                tossPayment = requestTossBillingPayment(candidate, reqVO, chargeAmt, lastCandidate);
+                billingAcnt = candidate;
+                break;
+            } catch (Exception e) {
+                Map<String, Object> failHisParams = new HashMap<>();
+                failHisParams.put("mcustNo", reqVO.getMcustNo());
+                failHisParams.put("tranTypeGbcd", TRAN_TYPE_CHRG);
+                failHisParams.put("acntSeq", candidate.getAcntSeq());
+                failHisParams.put("bankGbcd", candidate.getBankGbcd());
+                failHisParams.put("acntNo", candidate.getAcntNo());
+                failHisParams.put("bankAcntNm", candidate.getBankAcntNm());
+                failHisParams.put("realChrgAmt", 0);
+                failHisParams.put("procRstGbcd", PROC_RST_FAIL);
+                failHisParams.put("errMsgCntn", e.getMessage());
+                insertAutoChrgHis(failHisParams);
 
-            String errCd = e instanceof AutoChargeException ? ((AutoChargeException) e).getErrCd() : "BILLING_FAILED";
-            String message = String.format("자동충전 결제 실패 (acntSeq=%d) - %s", billingAcnt.getAcntSeq(), e.getMessage());
-            throw new AutoChargeException(errCd, message, e);
+                String errCd = e instanceof AutoChargeException ? ((AutoChargeException) e).getErrCd() : BILLING_FAILED_CD;
+                String message = String.format("자동충전 결제 실패 (acntSeq=%d) - %s", candidate.getAcntSeq(), e.getMessage());
+                boolean timeout = CONN_ERROR_CD.equals(errCd);
+                if (lastCandidate || timeout) {
+                    throw new AutoChargeException(errCd, message, e);
+                }
+                logger.warn("자동충전 결제 실패, 다음 순위 계좌로 재시도 - mcustNo: {}, 실패 acntSeq: {}, 사유: {}",
+                        reqVO.getMcustNo(), candidate.getAcntSeq(), e.getMessage());
+            }
         }
 
         Map<String, Object> hisParams = new HashMap<>();
@@ -1503,8 +1530,8 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
      * 토스 빌링키 자동결제 요청.
      * 참조: https://docs.tosspayments.com/guides/v2/billing/integration-api
      */
-    private JSONObject  requestTossBillingPayment(PEAAutoChargeVO billingInfo, PEAAutoChargeReq.Charge reqVO, int chargeAmt)
-            throws Exception {
+    private JSONObject  requestTossBillingPayment(PEAAutoChargeVO billingInfo, PEAAutoChargeReq.Charge reqVO, int chargeAmt,
+                                                  boolean notifyOnFail) throws Exception {
         String billKey = billingInfo.getBillKey();
         String customerKey = billingInfo.getCustKey();
 
@@ -1562,8 +1589,11 @@ public class PEAAutoChargeServiceImpl implements PEAAutoChargeService {
             logger.error("토스 빌링 결제 실패 - orderId: {}, status: {}, code: {}, message: {}",
                     orderId, statusCode, responseBody.get("code"), responseBody.get("message"));
             String tossCode = (String) responseBody.get("code");
-            notifyAutoChargeFail(reqVO.getMcustNo(), chargeAmt, tossCode);
-            throw new IllegalStateException(buildTossFailMessage(tossCode, statusCode));
+            if (notifyOnFail) {   // 다음 순위 계좌로 재시도할 실패면 알림톡을 보내지 않는다
+                notifyAutoChargeFail(reqVO.getMcustNo(), chargeAmt, tossCode);
+            }
+            String respCd = TossChargeFailReason.fromTossCode(tossCode).toCode();
+            throw new AutoChargeException(respCd == null ? BILLING_FAILED_CD : respCd, buildTossFailMessage(tossCode, statusCode));
         }
 
 
