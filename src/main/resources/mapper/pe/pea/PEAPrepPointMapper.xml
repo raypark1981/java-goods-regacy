@@ -52,7 +52,9 @@
 
         - 호출부(DAO 인터페이스/Service/Controller)는 이번 요청 범위에서 제외 (Mapper만).
     -->
-    <select id="selectChrgPntHisList" parameterType="map" resultType="hmfrnt.common.HdgmMap">
+    <select id="
+
+        selectChrgPntHisList" parameterType="map" resultType="hmfrnt.common.HdgmMap">
         /* PEAPrepPointDAO.selectChrgPntHisList */
         SELECT /* CommonSql.pageingTop */
             *
@@ -89,6 +91,19 @@
                              )
                         THEN 'Y' ELSE 'N'
                     END AS CNCL_AVAL_YN
+
+                  /* 충전취소 완료 여부: 적립(10) 행이고, 원장에 이 충전을 원승인번호로 가리키는 적립취소(20) 행이 있으면 'Y' (CNCL_AVAL_YN 의 "이미 취소된 충전 제외" 조건과 같은 근거) */
+                  , CASE
+                        WHEN PTLD.TRAN_TYPE_GBCD = '10'
+                         AND EXISTS (
+                                 SELECT 1
+                                   FROM PE_TRAN_LEDG_DTL X
+                                  WHERE X.MCUST_NO           = PTLD.MCUST_NO
+                                    AND X.TRAN_TYPE_GBCD     = '20'                      /* 적립취소 행 */
+                                    AND X.ALCO_CHRG_ORAPNO   = PTLD.ALCO_CHRG_APRVL_NO   /* 취소 행의 원승인번호 = 적립(10) 행의 승인번호 */
+                             )
+                        THEN 'Y' ELSE 'N'
+                    END AS CNCL_YN
                   <!-- ▲▲▲ 추가(3) 끝 ▲▲▲ -->
 
                   <!-- ▼▼▼ 추가(6): 자동/예약충전 계좌정보 (이력이 붙는 건만 값이 나오고 나머지는 NULL) ▼▼▼ -->
@@ -186,6 +201,28 @@
             <![CDATA[ WHERE ROWNUM <= #{firstIndex} + #{recordCountPerPage} ]]>
         )
         <![CDATA[ WHERE RNUM >= #{firstIndex} + 1 ]]>
+    </select>
+
+    <!--
+        충전 취소 완료 여부 조회.
+        취소하면 PE_TRAN_LEDG_DTL 에 적립취소(20) 행이 따로 쌓이고, 그 행의 ALCO_CHRG_ORAPNO(제휴사 원승인번호)에 원 충전(10) 행의
+        ALCO_CHRG_APRVL_NO 가 들어간다. 취소 행의 ALCO_CHRG_APRVL_NO 는 새 취소 승인번호라 충전 번호로는 찾을 수 없다.
+        적립(10) 행이 없으면 결과 없음(null) - 승인번호가 틀렸거나 다른 회원의 건.
+    -->
+    <select id="selectChrgCnclYn" resultType="string">
+        /* PEAPrepPointDAO.selectChrgCnclYn */
+        SELECT CASE WHEN EXISTS (
+                       SELECT 1
+                         FROM PE_TRAN_LEDG_DTL X
+                        WHERE X.MCUST_NO         = PTLD.MCUST_NO
+                          AND X.TRAN_TYPE_GBCD   = '20'                      /* 적립취소 행 */
+                          AND X.ALCO_CHRG_ORAPNO = PTLD.ALCO_CHRG_APRVL_NO   /* 취소 행의 원승인번호 = 적립(10) 행의 승인번호 */
+                   ) THEN 'Y' ELSE 'N' END AS CNCL_YN
+          FROM PE_TRAN_LEDG_DTL PTLD
+         WHERE PTLD.MCUST_NO           = #{mcustNo}
+           AND PTLD.TRAN_TYPE_GBCD     = '10'                                /* 적립(충전) 행 */
+           AND PTLD.ALCO_CHRG_APRVL_NO = #{alcoChrgAprvlNo}
+           AND ROWNUM = 1
     </select>
 
 </mapper>
