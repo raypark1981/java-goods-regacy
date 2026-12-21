@@ -19,6 +19,8 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Map;
 
+import java.util.concurrent.ThreadLocalRandom;
+
 @Service
 @RequiredArgsConstructor
 public class PEAOtcServiceImpl implements PEAOtcService {
@@ -41,7 +43,10 @@ public class PEAOtcServiceImpl implements PEAOtcService {
     private static final int CRD_NO_MAX_BYTES = 16; // AP_CUST_OTC_CRE_HIS.CRD_NO
 
     // OTC_CRE_SEQ 는 MAX+1 로 채번해서, 같은 고객의 요청이 동시에 들어오면 PK(ORA-00001) 중복이 난다. 그때 번호를 다시 구해 insert 하는 최대 횟수
-    private static final int OTC_CRE_SEQ_MAX_ATTEMPTS = 3;
+    private static final int OTC_CRE_SEQ_MAX_ATTEMPTS = 5;
+    // 재시도 전 무작위 대기(ms). 같은 순간에 몰려 실패한 요청들이 같은 시점에 다시 MAX 를 읽어 또 부딪히지 않게 재시도 시점을 흩어 준다
+    private static final int OTC_CRE_SEQ_RETRY_WAIT_MIN_MS = 10;
+    private static final int OTC_CRE_SEQ_RETRY_WAIT_MAX_MS = 50;
 
     private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -212,7 +217,7 @@ public class PEAOtcServiceImpl implements PEAOtcService {
 
     /**
      * OTC 생성 이력 insert. OTC_CRE_SEQ 는 고객별 MAX+1 이라 같은 고객의 요청이 거의 동시에 들어오면(참여사 재시도, 중복 호출 등) 같은 번호를
-     * 가져가 PK 중복(DuplicateKeyException)이 난다. 그때는 번호를 다시 구해서 최대 {@value #OTC_CRE_SEQ_MAX_ATTEMPTS}번까지 다시 insert 한다.
+     * 가져가 PK 중복(DuplicateKeyException)이 난다. 그때는 번호를 다시 구해서 최대 {@value #OTC_CRE_SEQ_MAX_ATTEMPTS}번까지 다시 insert 한다(재시도 전 10~50ms 무작위 대기).
      * 중복 키가 아닌 오류는 재시도하지 않고 그대로 던진다. OTC 값(otcVO.otcBcdCd)은 그대로 쓴다.
      */
     private void insertOtcCreHisWithRetry(PEAOtcCreHisVO otcVO) {
@@ -230,7 +235,18 @@ public class PEAOtcServiceImpl implements PEAOtcService {
                 }
                 logger.warn("OTC 생성 이력 PK 중복(동시 발급), 번호를 다시 구해 재시도 - mcustNo: {}, 시도 {}/{}, otcCreSeq: {}",
                         otcVO.getMcustNo(), attempt, OTC_CRE_SEQ_MAX_ATTEMPTS, otcVO.getOtcCreSeq());
+                sleepRandom(OTC_CRE_SEQ_RETRY_WAIT_MIN_MS, OTC_CRE_SEQ_RETRY_WAIT_MAX_MS);
             }
+        }
+    }
+
+    /** minMs ~ maxMs 사이 무작위로 쉰다. 충돌이 난 요청의 스레드만 쉬고, 다른 요청에는 영향이 없다. */
+    private void sleepRandom(int minMs, int maxMs) {
+        try {
+            Thread.sleep(ThreadLocalRandom.current().nextInt(minMs, maxMs + 1));
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("OTC 발급이 중단되었습니다.", ie);
         }
     }
 

@@ -223,13 +223,13 @@ public class PEAOtcServiceImplTest {
     }
 
     @Test
-    void issueOtc_PK_중복이_3번_계속되면_발급_실패() {
+    void issueOtc_PK_중복이_5번_계속되면_발급_실패() {
         Stub stub = new Stub(0);
         stub.duplicateFailures = 99;
 
         assertThrows(IllegalStateException.class, () -> new PEAOtcServiceImpl(stub.dao).issueOtc(issueReq(), request()));
 
-        assertEquals(3, stub.insertedSeqs.size());
+        assertEquals(5, stub.insertedSeqs.size());
     }
 
     @Test
