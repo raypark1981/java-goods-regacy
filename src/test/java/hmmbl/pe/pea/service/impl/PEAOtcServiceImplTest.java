@@ -27,6 +27,9 @@ public class PEAOtcServiceImplTest {
         final AtomicReference<PEAOtcCreHisVO> inserted = new AtomicReference<>();
         final PEAOtcDAO dao;
         String crdNo;   // selectCustCrdNo 가 돌려줄 카드번호 (null=카드 없음)
+        int duplicateFailures;                       // insertOtcCreHis 가 앞에서부터 PK 중복(DuplicateKeyException)으로 실패할 횟수
+        final List<Integer> insertedSeqs = new ArrayList<>();   // insert 시도마다 쓴 OTC_CRE_SEQ
+        int maxSeq = 0;                              // selectMaxOtcCreSeq 가 돌려줄 값 (0=이력 없음). insert 시도 때마다 다른 요청이 먼저 커밋한 것처럼 1씩 늘린다
 
         Stub(int... activeCntByAttempt) {
             CustInfoVO cust = new CustInfoVO();
@@ -43,11 +46,25 @@ public class PEAOtcServiceImplTest {
                                 int i = Math.min(checkedCodes.size() - 1, activeCntByAttempt.length - 1);
                                 return activeCntByAttempt[i];
                             }
+                            case "selectMaxOtcCreSeq": {
+                                if (maxSeq == 0) {
+                                    return null;   // 첫 발급
+                                }
+                                java.util.Map<String, Object> m = new java.util.HashMap<>();
+                                m.put("OTC_CRE_SEQ", maxSeq);
+                                return m;
+                            }
                             case "insertOtcCreHis":
-                                inserted.set((PEAOtcCreHisVO) args[0]);
+                                PEAOtcCreHisVO vo = (PEAOtcCreHisVO) args[0];
+                                insertedSeqs.add(vo.getOtcCreSeq());
+                                if (insertedSeqs.size() <= duplicateFailures) {
+                                    maxSeq = vo.getOtcCreSeq();   // 다른 요청이 이 번호를 먼저 가져갔다
+                                    throw new org.springframework.dao.DuplicateKeyException("ORA-00001: PK_AP_CUST_OTC_CRE_HIS");
+                                }
+                                inserted.set(vo);
                                 return null;
                             default:
-                                return null;   // selectMaxOtcCreSeq → null(첫 발급)
+                                return null;
                         }
                     });
         }
@@ -189,5 +206,47 @@ public class PEAOtcServiceImplTest {
         assertNull(issue.getPtcoId());
         assertNull(issue.getPtcoChId());
         assertNull(issue.getCrdNo());
+    }
+
+    @Test
+    void issueOtc_PK_중복이면_번호를_다시_구해_재시도해서_성공한다() throws Exception {
+        Stub stub = new Stub(0);
+        stub.maxSeq = 4;
+        stub.duplicateFailures = 2;   // 5번, 6번이 다른 요청에 먼저 쓰임 → 7번에 성공
+
+        PEAOtcResVO.Issue res = new PEAOtcServiceImpl(stub.dao).issueOtc(issueReq(), request());
+
+        assertEquals(java.util.Arrays.asList(5, 6, 7), stub.insertedSeqs);
+        assertEquals(7, stub.inserted.get().getOtcCreSeq());
+        assertEquals(res.getOtcBcdCd(), stub.inserted.get().getOtcBcdCd());   // OTC 값은 그대로
+        assertEquals(1, stub.checkedCodes.size());                              // 코드 중복 검사는 다시 안 한다
+    }
+
+    @Test
+    void issueOtc_PK_중복이_3번_계속되면_발급_실패() {
+        Stub stub = new Stub(0);
+        stub.duplicateFailures = 99;
+
+        assertThrows(IllegalStateException.class, () -> new PEAOtcServiceImpl(stub.dao).issueOtc(issueReq(), request()));
+
+        assertEquals(3, stub.insertedSeqs.size());
+    }
+
+    @Test
+    void issueOtc_중복_키가_아닌_DB_오류는_재시도하지_않는다() {
+        Stub stub = new Stub(0);
+        PEAOtcDAO failing = (PEAOtcDAO) Proxy.newProxyInstance(PEAOtcDAO.class.getClassLoader(), new Class<?>[]{PEAOtcDAO.class},
+                (p, m, a) -> {
+                    if ("insertOtcCreHis".equals(m.getName())) {
+                        stub.insertedSeqs.add(1);
+                        throw new org.springframework.dao.DataIntegrityViolationException("ORA-01400");
+                    }
+                    return m.invoke(stub.dao, a);
+                });
+
+        assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+                () -> new PEAOtcServiceImpl(failing).issueOtc(issueReq(), request()));
+
+        assertEquals(1, stub.insertedSeqs.size());
     }
 }

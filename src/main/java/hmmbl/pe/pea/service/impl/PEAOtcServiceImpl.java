@@ -9,6 +9,7 @@ import hmmbl.pe.pea.vo.PEAOtcResVO;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 
 import javax.servlet.http.HttpServletRequest;
@@ -39,6 +40,9 @@ public class PEAOtcServiceImpl implements PEAOtcService {
     private static final int PTCO_ID_LENGTH = 4;
     private static final int CRD_NO_MAX_BYTES = 16; // AP_CUST_OTC_CRE_HIS.CRD_NO
 
+    // OTC_CRE_SEQ 는 MAX+1 로 채번해서, 같은 고객의 요청이 동시에 들어오면 PK(ORA-00001) 중복이 난다. 그때 번호를 다시 구해 insert 하는 최대 횟수
+    private static final int OTC_CRE_SEQ_MAX_ATTEMPTS = 3;
+
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private final PEAOtcDAO peaOtcDAO;
@@ -56,13 +60,8 @@ public class PEAOtcServiceImpl implements PEAOtcService {
         String vlidEndDtm = now.plusMinutes(OTC_VALID_MINUTES).format(DTM_FORMATTER);
         String otcBcdCd = generateUniqueOtcCode(issuDtm);
 
-        Map<String, Object> maxOtcCreSeqMap = peaOtcDAO.selectMaxOtcCreSeq(reqVO.getMcustNo());
-        Number maxOtcCreSeq = maxOtcCreSeqMap == null ? null : (Number) maxOtcCreSeqMap.get("OTC_CRE_SEQ");
-        int otcCreSeq = maxOtcCreSeq == null ? 1 : maxOtcCreSeq.intValue() + 1;
-
         PEAOtcCreHisVO otcVO = new PEAOtcCreHisVO();
         otcVO.setMcustNo(reqVO.getMcustNo());
-        otcVO.setOtcCreSeq(otcCreSeq);
         otcVO.setOtcBcdCd(otcBcdCd);
         otcVO.setIssuDtm(issuDtm);
         otcVO.setVlidEndDtm(vlidEndDtm);
@@ -75,7 +74,7 @@ public class PEAOtcServiceImpl implements PEAOtcService {
         otcVO.setRgstIp(request.getRemoteAddr());
         otcVO.setChgpId(reqVO.getMcustNo());
         otcVO.setChgpIp(request.getRemoteAddr());
-        peaOtcDAO.insertOtcCreHis(otcVO);
+        insertOtcCreHisWithRetry(otcVO);
 
         logger.info("OTC 발급 완료 - mcustNo: {}", reqVO.getMcustNo());
 
@@ -208,6 +207,30 @@ public class PEAOtcServiceImpl implements PEAOtcService {
         if (actualBytes > maxBytes) {
             throw new IllegalStateException(
                     String.format("%s 값이 너무 깁니다. (실제: %d byte, 최대: %d byte)", fieldLabel, actualBytes, maxBytes));
+        }
+    }
+
+    /**
+     * OTC 생성 이력 insert. OTC_CRE_SEQ 는 고객별 MAX+1 이라 같은 고객의 요청이 거의 동시에 들어오면(참여사 재시도, 중복 호출 등) 같은 번호를
+     * 가져가 PK 중복(DuplicateKeyException)이 난다. 그때는 번호를 다시 구해서 최대 {@value #OTC_CRE_SEQ_MAX_ATTEMPTS}번까지 다시 insert 한다.
+     * 중복 키가 아닌 오류는 재시도하지 않고 그대로 던진다. OTC 값(otcVO.otcBcdCd)은 그대로 쓴다.
+     */
+    private void insertOtcCreHisWithRetry(PEAOtcCreHisVO otcVO) {
+        for (int attempt = 1; ; attempt++) {
+            Map<String, Object> maxOtcCreSeqMap = peaOtcDAO.selectMaxOtcCreSeq(otcVO.getMcustNo());
+            Number maxOtcCreSeq = maxOtcCreSeqMap == null ? null : (Number) maxOtcCreSeqMap.get("OTC_CRE_SEQ");
+            otcVO.setOtcCreSeq(maxOtcCreSeq == null ? 1 : maxOtcCreSeq.intValue() + 1);
+            try {
+                peaOtcDAO.insertOtcCreHis(otcVO);
+                return;
+            } catch (DuplicateKeyException e) {
+                if (attempt >= OTC_CRE_SEQ_MAX_ATTEMPTS) {
+                    logger.error("OTC 생성 이력 PK 중복으로 {}번 시도해도 발급하지 못함 - mcustNo: {}", attempt, otcVO.getMcustNo(), e);
+                    throw new IllegalStateException("OTC 발급에 실패했습니다. 다시 시도해주세요.");
+                }
+                logger.warn("OTC 생성 이력 PK 중복(동시 발급), 번호를 다시 구해 재시도 - mcustNo: {}, 시도 {}/{}, otcCreSeq: {}",
+                        otcVO.getMcustNo(), attempt, OTC_CRE_SEQ_MAX_ATTEMPTS, otcVO.getOtcCreSeq());
+            }
         }
     }
 
