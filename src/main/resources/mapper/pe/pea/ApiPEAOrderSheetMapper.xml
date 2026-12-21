@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+    "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<mapper namespace="hmmbl.pe.pea.service.dao.ApiPEAOrderSheetDAO">
+
+    <!--
+        주문서 정보 조회 - 회사 실소스 ApiPEAOrderSheetDAO.getOrderSheetInfo (캡처 2장 판독).
+        mcustNo 는 캡처에 테스트용 고객번호가 박혀 있었고 #{mcustNo} 파라미터로 바꿨다.
+
+        ★ 포인트 계산 (안쪽 서브쿼리에서 AP/PE 잔액과 보유한도를 만들고, 바깥 SELECT 에서 계산)
+          AP_AVAL_PNT = AP_CUST_PNT_INF 가용포인트  (일반 + 선불 전체)
+          PE_AVAL_PNT = PE_CUST_PNT_INF.AVAL_PNT    (선불 보유 잔액)
+          PE_LMT_PNT  = 보유한도 (PE_CRD_MST.CERT_YN='Y' → CM_OPER_BSIC_MST 'AP19'(200만) / 아니면 'AP09'(50만))
+
+          TOT_AVAL_PNT  = AP_AVAL_PNT                                   총 가용포인트
+          GNRL_PNT      = AP_AVAL_PNT - PE_AVAL_PNT (AP 가 음수면 AP 그대로)   일반포인트
+          PE_PNT        = MIN(PE_AVAL_PNT, PE_LMT_PNT)                  한도 안에서 쓸 수 있는 선불포인트
+          WAIT_PNT      = PE_AVAL_PNT - PE_LMT_PNT (한도 초과분만)         대기포인트(한도 초과로 못 쓰고 대기)
+          CHRG_AVAL_PNT = 충전가능포인트
+                          PE_AVAL_PNT = 0  → PE_LMT_PNT (한도 전체)
+                          PE_AVAL_PNT > 한도 → 0
+                          그 외           → PE_LMT_PNT - PE_AVAL_PNT
+
+        ★ 캡처가 흐려서 확인이 필요한 부분 (TODO)
+          - AP_CUST_PNT_INF 의 가용포인트 컬럼명: 캡처는 T1.AVAL_PNT 로 읽히지만, 이 프로젝트의 테이블 문서/VO/DAO 는 AVLB_PNT.
+            지금은 AVLB_PNT 로 씀 (회사 쿼리와 다르면 이 한 줄만 고치면 됨)
+          - T3 테이블: PE_CRD_MST 로 씀 (sbatch-api RsvChargeBatchMapper 의 보유한도 쿼리와 같은 조인)
+          - IMG_PATH 연결 문자열: IMG_PATH || '/' || IMG_NM 으로 읽음
+
+        - 호출부(DAO 인터페이스/Service/Controller)는 이번 요청 범위에서 제외 (Mapper만).
+    -->
+    <select id="getOrderSheetInfo" parameterType="String" resultType="hmfrnt.common.HdgmMap">
+        /* ApiPEAOrderSheetDAO.getOrderSheetInfo */
+        SELECT
+            CASE WHEN PE_AVAL_PNT > PE_LMT_PNT THEN PE_AVAL_PNT - PE_LMT_PNT
+                 ELSE 0
+            END AS WAIT_PNT
+          , CASE WHEN AP_AVAL_PNT &lt; 0 THEN AP_AVAL_PNT
+                 ELSE AP_AVAL_PNT - PE_AVAL_PNT
+            END AS GNRL_PNT
+          , CASE WHEN PE_AVAL_PNT > PE_LMT_PNT THEN PE_LMT_PNT
+                 ELSE PE_AVAL_PNT
+            END AS PE_PNT
+          , AP_AVAL_PNT AS TOT_AVAL_PNT
+          , CASE WHEN PE_AVAL_PNT = 0 THEN PE_LMT_PNT
+                 WHEN PE_AVAL_PNT > PE_LMT_PNT THEN 0
+                 ELSE PE_LMT_PNT - PE_AVAL_PNT
+            END AS CHRG_AVAL_PNT
+          , DECODE((SELECT PSSI.SIMP_STLM_ID
+                      FROM PE_SIMP_STLM_ID_INF PSSI
+                     WHERE PSSI.MCUST_NO = #{mcustNo}), NULL, 'N', 'Y') AS SIMP_STLM_ID_YN
+          , CERT_YN
+          , PNT_TYPE_GBCD
+          , AUTO_CHRG_YN
+          , BANK_ACNT_NM
+          , SUBSTR(ACNT_NO, -8) AS ACNT_NO
+          , ACNT_SEQ
+          , IMG_PATH || '/' || IMG_NM AS IMG_PATH
+        FROM
+        (
+            SELECT
+                T1.MCUST_NO
+              , CASE WHEN NVL(T3.CERT_YN, 'N') = 'Y'
+                     THEN (SELECT TO_NUMBER(M.OPER_BSIC_VAL)
+                             FROM CM_OPER_BSIC_MST M
+                            WHERE TO_CHAR(SYSDATE, 'YYYYMMDD') BETWEEN M.APLY_STRT_DT AND M.APLY_END_DT
+                              AND M.USE_YN = 'Y'
+                              AND M.OPER_BSIC_GBCD = 'AP19')
+                     ELSE (SELECT TO_NUMBER(M.OPER_BSIC_VAL)
+                             FROM CM_OPER_BSIC_MST M
+                            WHERE TO_CHAR(SYSDATE, 'YYYYMMDD') BETWEEN M.APLY_STRT_DT AND M.APLY_END_DT
+                              AND M.USE_YN = 'Y'
+                              AND M.OPER_BSIC_GBCD = 'AP09')
+                END AS PE_LMT_PNT
+              , NVL(T1.AVLB_PNT, 0) AS AP_AVAL_PNT            /* TODO 캡처는 T1.AVAL_PNT 로 읽힘 - 위 주석 참고 */
+              , NVL(T2.AVAL_PNT, 0) AS PE_AVAL_PNT
+              , NVL(T3.CERT_YN, 'N') AS CERT_YN
+              , T1.PNT_TYPE_GBCD
+              , CRD.AUTO_CHRG_YN
+              , CAM.BANK_ACNT_NM
+              , CAM.ACNT_NO
+              , CAM.ACNT_SEQ
+              , CCM.CD_MST_1_RMRK AS IMG_NM
+              , CCM.CD_MST_2_RMRK AS IMG_PATH
+            FROM
+                AP_CUST_PNT_INF T1
+            LEFT JOIN PE_CUST_PNT_INF T2
+                   ON T1.MCUST_NO = T2.MCUST_NO
+            LEFT JOIN PE_CRD_MST T3
+                   ON T1.MCUST_NO = T3.MCUST_NO
+            LEFT JOIN AP_CUST_AUTO_CHRG_REQ_DTL CRD
+                   ON CRD.MCUST_NO = T1.MCUST_NO
+            LEFT JOIN AP_CUST_CHRG_ACNT_MNG CAM
+                   ON CRD.MCUST_NO = CAM.MCUST_NO
+                  AND CRD.PTY1_ACNT_SEQ = CAM.ACNT_SEQ
+            LEFT JOIN CM_CD_MST CCM
+                   ON CCM.CSF_CD = 'BANK_GBCD'
+                  AND CCM.CD = CAM.BANK_GBCD
+            WHERE
+                T1.MCUST_NO = #{mcustNo}
+        )
+    </select>
+
+</mapper>
